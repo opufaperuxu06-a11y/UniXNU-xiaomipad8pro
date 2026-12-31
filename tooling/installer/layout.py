@@ -51,9 +51,29 @@ ALSO_TYPES = {WINDOWS_WINRE_NAME: (WINDOWS_TYPE,)}
 CFG = dict(disk=board.DISK)
 
 
-def need(condition, message):
+class Refusal(ValueError):
+    """What stops an installation, by the name of the check and what it saw: both go to the log (never a serial number or an
+    address), the message to the screen."""
+
+    def __init__(self, message, check, **seen):
+        super().__init__(message)
+        self.check, self.seen = check, seen
+
+
+def log_line(verdict, check, seen):
+    """One line of the log for a check: CHECK stop|note NAME key=value."""
+    words = (f'{key}={re.sub(r"[^!-~]+", "_", str(value)) or "-"}' for key, value in seen.items())
+    return ' '.join(('CHECK', verdict, check, *words))
+
+
+def note(check, **seen):
+    """What a check does not recognise, and no danger is known of: logged by its name, and the installation goes on."""
+    print(log_line('note', check, seen), flush=True)
+
+
+def need(condition, message, check=None, **seen):
     if not condition:
-        raise ValueError(message)
+        raise Refusal(message, check, **seen) if check else ValueError(message)
 
 
 @dataclass(frozen=True)
@@ -87,49 +107,70 @@ class Table:
         return any(p.name == name and p.kind in (TYPES[name], *ALSO_TYPES.get(name, ())) for p in self.parts)
 
 
+def refused(zh, en):
+    """The text of a partition table that is refused: what was found and one way out that works in every such state."""
+    return (f'{zh}（未写入任何数据）：请用官方完整线刷包恢复澎湃 OS（切勿选择 lock），开机一次后再试。 / '
+            f'{en} (nothing was written): flash the official full HyperOS package (never "lock"), start it once, then try again')
+
+
+def unknown_parts(table):
+    """Log what validate() lets pass, once for each start of the installer."""
+    for want, p in zip(board.PROTECTED, table.parts):
+        if p.kind not in (want[4], board.ALSO.get(p.name)):
+            note('partition-type', number=p.number, name=p.name, type=p.kind)
+    if [p.number for p in table.parts] != list(range(1, len(table.parts) + 1)):
+        note('partition-numbering', numbers='+'.join(str(p.number) for p in table.parts[KEPT:]))
+    for p in unrecognised(table):
+        note('partition-unknown', number=p.number, name=p.name, type=p.kind, gib=p.size // GIB)
+
+
 def geometry(sectors, sector, last):
     return f'{sectors} sectors of {sector} bytes, the last usable one {last}'
+
+
+TABLE_UNREAD = ('没有读到完整的分区表（未写入任何数据）：请关机后重新启动安装程序再试 / The partition table could not be read in full: Missing '
+                'partition identity (nothing was written). Power off, start the installer again and retry')
 
 
 def parse(text):
     """Accept sgdisk's print and info records."""
     def field(pattern, source=text):
         match = re.search(pattern, source, re.M)
-        need(match is not None, f'Missing sgdisk field: {pattern}')
+        need(match is not None, TABLE_UNREAD, 'table-read', missing=pattern)
         return match[1]
     sectors = int(field(r'Disk \S+: (\d+) sectors'))
     sector = int(field(r'Sector size \(logical/physical\): (\d+)/'))
     last = int(field(r'last usable sector is (\d+)'))
-    need(sector == SECTOR, f'Expected {SECTOR}-byte logical sectors; the disk has {geometry(sectors, sector, last)}')
+    need(sector == SECTOR, refused('存储的扇区大小不属于这款平板', f'Expected {SECTOR}-byte logical sectors; the disk has '
+                                   f'{geometry(sectors, sector, last)}'), 'disk-size', sectors=sectors, sector=sector, last=last)
     guid = field(r'Disk identifier \(GUID\): ([A-Fa-f0-9-]+)').upper()
-    rows = re.findall(r'^\s*(\d+)\s+(\d+)\s+(\d+)\s+.*?\s+[0-9A-Fa-f]{4}\s+(\S+)\s*$', text, re.M)
-    infos = {}
+    # Of the row only the numbers are read: sgdisk cuts a name there after 23 characters, and names may be empty, have spaces or be the
+    # same twice. `installer-device inspect` prints the records in the rows' order.
+    rows = re.findall(r'^[ \t]*(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+[\d.]+ (?:[KMGTPE]iB|bytes)[ \t]+[0-9A-Fa-f]{4}\b', text, re.M)
+    infos = []
     for match in re.finditer(r'Partition GUID code: ([\s\S]*?)(?=Partition GUID code:|\Z)', text):
         info = 'Partition GUID code: ' + match[1]
-        name = field(r"Partition name: '([^']+)'", info)
-        infos[name] = (field(r'Partition GUID code: ([A-Fa-f0-9-]+)', info).upper(),
-                       field(r'Partition unique GUID: ([A-Fa-f0-9-]+)', info).upper(),
-                       field(r'Attribute flags: ([A-Fa-f0-9]+)', info))
+        infos.append((int(field(r'First sector: (\d+)', info)), int(field(r'Last sector: (\d+)', info)),
+                      field(r"Partition name: '(.*)'[ \t]*$", info), field(r'Partition GUID code: ([A-Fa-f0-9-]+)', info).upper(),
+                      field(r'Partition unique GUID: ([A-Fa-f0-9-]+)', info).upper(), field(r'Attribute flags: ([A-Fa-f0-9]+)', info)))
+    need(len(rows) == len(infos), TABLE_UNREAD, 'table-read', rows=len(rows), records=len(infos))
     parts = []
-    for n, start, end, name in rows:
-        need(name in infos, f'Missing partition identity for {name}')
-        parts.append(Partition(int(n), int(start), int(end), name, *infos[name]))
+    for (n, *place), (first, last_, *identity) in zip(rows, infos):
+        need([int(at) for at in place] == [first, last_], TABLE_UNREAD, 'table-read', number=n)
+        parts.append(Partition(int(n), first, last_, *identity))
     return Table(sectors, last, guid, parts)
 
 
 def _prefix_differs(parts):
-    """The number of the first partition that differs from the factory's 33, None when none does. The two partitions of an A/B
-    pair may carry their type GUIDs in either order."""
-    want = list(board.PROTECTED)
-    have = [(p.number, p.name, p.first, p.last, p.kind) for p in parts[:KEPT]]
-    for i, (*place, _) in enumerate(want[:len(have)]):
-        if have[i][4] == board.ALSO.get(place[1]):
-            want[i] = (*place, have[i][4])
-    for i in range(len(want) - 1):
-        a, b = want[i], want[i + 1]
-        if a[1].endswith('_a') and b[1] == a[1][:-2] + '_b' and [h[4] for h in have[i:i + 2]] == [b[4], a[4]]:
-            want[i], want[i + 1] = (*a[:4], b[4]), (*b[:4], a[4])
-    return next((w[0] for w, h in zip(want, have) if w != h), None)
+    """The number of the first partition whose number, name or place differs from the factory's 33, None when none does. Their types are
+    not asked: production batches differ in them (bk07), an Android update changes them, and an installation leaves them as they are."""
+    return next((want[0] for want, p in zip(board.PROTECTED, parts) if want[:4] != (p.number, p.name, p.first, p.last)), None)
+
+
+def unrecognised(table):
+    """The partitions behind userdata that are no part of a layout here: another tool's, or a later version's. A clean installation
+    replaces them with everything else there, the other modes leave them."""
+    return [p for p in table.parts[KEPT + 1:] if p.kind not in (TYPES.get(p.name), *ALSO_TYPES.get(p.name, ()))]
 
 
 def usable_last(table):
@@ -143,33 +184,35 @@ def validate(table):
     Its partitions may have been resized since plan() made them, or be an earlier Piano layout: sizes, alignment and order are plan()'s,
     not asked here."""
     need(pad.capacity_of(table.sectors) and table.sectors - 10 <= table.last <= table.sectors - 4,
-         'Only this tablet\'s UFS disk geometries are accepted; the disk has ' + geometry(table.sectors, SECTOR, table.last))
-    need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
-    need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
-    need(len(table.parts) > KEPT, 'Missing userdata')
+         refused('存储的大小或分区表的末尾不属于这款平板', 'Only this tablet\'s UFS disk geometries are accepted; the disk has ' +
+                 geometry(table.sectors, SECTOR, table.last)), 'disk-geometry', sectors=table.sectors, last=table.last)
+    need(len(table.parts) > KEPT, refused('分区表里没有 userdata', 'Missing userdata'), 'userdata', partitions=len(table.parts))
     differs = _prefix_differs(table.parts)
-    need(differs is None, f'Protected partition {differs} differs from the supported layout; nothing was written')
-    data = table.part('userdata')
-    need((data.number, data.first, data.kind) == (KEPT + 1, pad.USERDATA_FIRST, TYPES['userdata']), 'userdata identity or start differs')
+    if differs is not None:
+        seen = table.parts[differs - 1]
+        raise Refusal(refused(f'第 {differs} 个系统分区的位置或名称与这款平板出厂时不同', f'Protected partition {differs} differs from this '
+                              'tablet\'s factory layout'), 'protected-partition', number=seen.number, name=seen.name, first=seen.first, last=seen.last)
+    data = table.parts[KEPT]
+    need((data.number, data.name, data.first, data.kind) == (KEPT + 1, 'userdata', pad.USERDATA_FIRST, TYPES['userdata']),
+         refused('userdata 分区的编号或起点与这款平板出厂时不同', 'userdata identity or start differs'), 'userdata',
+         number=data.number, name=data.name, first=data.first, type=data.kind)
     placed = sorted(table.parts, key=lambda p: p.first)
-    for a, b in zip(placed, placed[1:]):
-        need(a.first <= a.last < b.first, 'Overlapping partitions')
-    last = placed[-1]
-    need(last.first <= last.last, 'Overlapping partitions')
-    need(last.last <= table.last, 'Partition exceeds the disk')
-    tail = table.parts[KEPT + 1:]
-    for part in tail:
-        need(part.name in TYPES, f'Unrecognized partition {part.name}')
-        need(part.kind in (TYPES[part.name], *ALSO_TYPES.get(part.name, ())), f'Wrong type for {part.name}')
-    names = {p.name for p in tail}
-    need(MACOS_NAME not in names or ESP_NAME in names, 'macos_data without an esp')
+    for a, b in zip(placed, [*placed[1:], None]):
+        need(a.first <= a.last < (b.first if b else table.last + 1), refused('分区表里有互相重叠或超出存储的分区',
+             'Overlapping partitions, or one that exceeds the disk'), 'overlap', number=a.number, first=a.first, last=a.last)
+    # The rest is found by its name: two of one would leave open which is meant. Other tools' names may repeat.
+    ours = [p.name for p in table.parts if p.name in TYPES or p.number <= KEPT or p.name in {row[1] for row in board.PROTECTED}]
+    twice = next((name for name in ours if ours.count(name) > 1), None)
+    need(twice is None, refused(f'分区表里有两个名为 {twice} 的分区', f'Duplicate partition names: {twice}'), 'duplicate-name', name=twice)
+    others = unrecognised(table)
+    names = {p.name for p in table.parts[KEPT + 1:]} - {p.name for p in others}
+    if MACOS_NAME in names and ESP_NAME not in names:
+        note('macos-without-esp')
+        names.remove(MACOS_NAME)   # nothing starts it
     win_split = names & set(WINDOWS_SPLIT_NAMES)
-    has_windows = False
-    if WINDOWS_NAME in names or win_split:
-        need((WINDOWS_NAME in names) != bool(win_split) and
-             (not win_split or {WINDOWS_MSR_NAME, WINDOWS_C_NAME} <= win_split),
-             'Incomplete or conflicting Windows partitions')
-        has_windows = True
+    has_windows = bool(WINDOWS_NAME in names or win_split)
+    if has_windows and ((WINDOWS_NAME in names) == bool(win_split) or win_split and not {WINDOWS_MSR_NAME, WINDOWS_C_NAME} <= win_split):
+        note('windows-partitions', names='+'.join(sorted(names & {WINDOWS_NAME, *WINDOWS_SPLIT_NAMES})))
     kind = [system for system, present in (('windows', has_windows), ('linux', LINUX_NAME in names),
                                            ('macos', MACOS_NAME in names)) if present]
     return '-'.join(kind) or 'stock'
@@ -246,7 +289,8 @@ def plan(table, layout, sizes=None):
     need(sizes.keys() <= allowed, f'Layout {layout} has no size for {", ".join(sorted(sizes.keys() - allowed))}')
     wanted.update(sizes)
     for system, gib in wanted.items():
-        need(type(gib) is int and gib >= LEAST_GIB[system], f'{system} needs at least {LEAST_GIB[system]} GiB')
+        need(type(gib) is int and gib >= LEAST_GIB[system], f'{system} 至少需要 {LEAST_GIB[system]} GiB（未写入任何数据）：请调大 / '
+             f'{system} needs at least {LEAST_GIB[system]} GiB (nothing was written): give it more', 'system-room', system=system, gib=gib)
     user = replace(table.part('userdata'), last=pad.USERDATA_FIRST + wanted['android'] * pad.GIB - 1)
     esp_first = pad.align8(user.last + 1)
     macos_first = esp_first + board.ESP_GIB * pad.GIB
@@ -254,7 +298,9 @@ def plan(table, layout, sizes=None):
     end = (usable_last(table) + 1 - pad.TAIL_MIN) // ALIGN * ALIGN   # what the reserved tail leaves, on the partition grid
     macos_blocks = end - after - macos_first
     need(macos_blocks >= LEAST_GIB['macos'] * pad.GIB,
-         f'macOS needs at least {LEAST_GIB["macos"]} GiB; these sizes leave it {max(0, macos_blocks) // pad.GIB}')
+         f'macOS 至少需要 {LEAST_GIB["macos"]} GiB，按现在的大小只剩 {max(0, macos_blocks) // pad.GIB} GiB（未写入任何数据）：请把其他系统调小 / '
+         f'macOS needs at least {LEAST_GIB["macos"]} GiB; these sizes leave it {max(0, macos_blocks) // pad.GIB} '
+         '(nothing was written): make the other systems smaller', 'macos-room', gib=max(0, macos_blocks) // pad.GIB)
     parts = table.parts[:KEPT] + [user]
     cursor = esp_first
     for name, blocks in ((ESP_NAME, board.ESP_GIB * pad.GIB), (MACOS_NAME, macos_blocks),

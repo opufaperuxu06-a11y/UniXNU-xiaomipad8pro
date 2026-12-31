@@ -101,3 +101,29 @@ Checks: The comparison table records `ours-OK`, `ours-missing` and `unknown` for
 Root cause: Confirmed TX frame-ring saturation on installed y12m. The unpaced pulls raised send drops from 0 to 825 while the link stayed up, and pacing the same 4 MiB kept the counter flat and delivered the full stream. The direct callback propagates the family's numeric dropped status as `EPERM` when that status reaches TCP.
 
 ONE change: Add the default-off `piano-usb-net-txflow=1` path through IONetworkingFamily's `IOBasicOutputQueue`. Stall and retain the head mbuf on TX ring exhaustion. Service the queue after USB frees ring space and flush pending frames on link loss. The host model covers saturation, resumption and link-down while stalled. The RAM A/B uses this same change.
+
+## The Mac stops reading bulk IN (2026-12-30)
+
+Three times that day the Mac stopped completing NTB IN on tablet two while its own frames kept arriving. In the logged case the first
+timeout came at 16:09:39, the 8th at 16:10:09, the 128th at 16:43:32 and the 256th at 17:06:09; only a reboot of the tablet ended it.
+Why the Mac stops is not known. What the gadget does (`Dwc3Gadget.h`, `netPump`, `netInReconnect`), each step only when the one before
+brought no completed NTB IN:
+
+1. After 2 s with an NTB unread on a live link: END TRANSFER and fresh NTBs.
+2. At timeouts 2 and 4 in a row: NetworkConnection 0, ConnectionSpeedChange, NetworkConnection 1.
+3. At timeout 8: a soft disconnect and connect (Linux `dwc3_gadget_soft_disconnect`, `dwc3_gadget_soft_connect`), so the Mac enumerates
+   the whole device again; the console and the user pipe drop with it and come back with the new configuration. Again after 16 and
+   after 32 timeouts, then no more (Linux `DWC3_ERR_RECOVERY_MAX`, 3). It waits for a running control transfer to end, and a completed
+   NTB IN or a SET_INTERFACE that came first cancels it.
+
+The attempts of step 3 come back when the host has read without a timeout for as long as it had not (16, 32 or 64 s), at a USB-C detach,
+at a wake, and at a bus reset more than 10 s after the gadget's own restart, so a new host has them without UCSI. Linux clears its count at
+every bus reset (`dwc3_gadget_reset_interrupt`); the reset that answers our own reconnect is left out here, or a host that never reads
+would be enumerated again for ever.
+
+The disconnect follows Linux's order: the data endpoints' transfers end first, EP0 stays armed and refuses requests until the core has
+halted, and the core soft reset ends its SETUP transfer. A system sleep asked for meanwhile stops the reconnect with the core halted; a
+wake that overtakes the sleep finishes it.
+
+The `usb` monitor command counts them: `NTB IN timeouts N (link pulses N, reconnects N, recovered N)`. Host tests only so far: whether a
+Mac reads again after step 2 or step 3 is not yet measured on a tablet.

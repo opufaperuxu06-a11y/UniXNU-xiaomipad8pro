@@ -2080,20 +2080,29 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoFree fr{reply.handle};
         CHECK(p.client.freeBo(&fr)==kIOReturnSuccess && p.client.freeBo(&fr)==kIOReturnBadArgument);
         CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[2]==offruns);
-        /* The size threshold applies even with a 4 KiB alignment request. */
+        /* W-412: only a 64 KiB aligned request of at most 32 MiB takes runs; the others go to the page list without a search. */
         NativeAdrenoAbiBoAlloc small{60u<<10,16,0};NativeAdrenoAbiBoAllocReply smallReply{};
         CHECK(p.client.allocBo(&small,&smallReply,&ringclock)==kIOReturnSuccess && !p.client.memoryOf(smallReply.handle)->chunked());
         NativeAdrenoAbiBoAlloc unaligned{128u<<10,12,0};NativeAdrenoAbiBoAllocReply unalignedReply{};
         CHECK(p.client.allocBo(&unaligned,&unalignedReply,&ringclock)==kIOReturnSuccess &&
-              p.client.memoryOf(unalignedReply.handle)->chunked());
-        CHECK(native_adreno_chunk_stats[0]==bos+2 && native_adreno_chunk_stats[3]==fell);
+              !p.client.memoryOf(unalignedReply.handle)->chunked());
+        NativeAdrenoAbiBoAlloc large{NativeAdrenoChunkMaxBoBytes+4096,16,0};NativeAdrenoAbiBoAllocReply largeReply{};
+        CHECK(p.client.allocBo(&large,&largeReply,&ringclock)==kIOReturnSuccess &&
+              !p.client.memoryOf(largeReply.handle)->chunked());
+        CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[3]==fell);
         /* A fragmented system gives no 64 KiB block: the BO silently goes to the page list, counted as a fallback. */
         fixture.mode=Scattered;fixture.contiguous_limit=32u<<10;
         NativeAdrenoAbiBoAlloc hard{128u<<10,16,0};NativeAdrenoAbiBoAllocReply hardReply{};
         CHECK(p.client.allocBo(&hard,&hardReply,&ringclock)==kIOReturnSuccess && hardReply.handle);
         CHECK(!p.client.memoryOf(hardReply.handle)->chunked() && p.client.memoryOf(hardReply.handle)->spanCount()==32 &&
-              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[0]==bos+2);
+              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[0]==bos+1);
         fixture.contiguous_limit=0;fixture.mode=Contiguous;
+        /* W-412: that failed search holds back the next ones: with runs to be had again the BO still takes the page list, unasked. */
+        CHECK(native_adreno_contig_backoff[0]==NativeAdrenoChunkBytes);
+        const unsigned before=fixture.created;
+        CHECK(p.client.allocBo(&hard,&hardReply,&ringclock)==kIOReturnSuccess && fixture.created==before+1 &&
+              !p.client.memoryOf(hardReply.handle)->chunked() && native_adreno_chunk_stats[3]==fell+2);
+        native_adreno_contig_backoff[0]=0;
         /* The bound is no refusal to this client either: with the live-byte budget full the same request takes the page list,
          * counted once as the bound turning it away and once as the fallback it caused. */
         const uint64_t live0=native_adreno_chunk_live,turned=native_adreno_chunk_stats[4];
@@ -2102,8 +2111,8 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoAlloc bounded{128u<<10,16,0};NativeAdrenoAbiBoAllocReply boundedReply{};
         CHECK(p.client.allocBo(&bounded,&boundedReply,&ringclock)==kIOReturnSuccess && boundedReply.handle);
         CHECK(!p.client.memoryOf(boundedReply.handle)->chunked() && fixture.created==created+1 &&
-              native_adreno_chunk_stats[3]==fell+2 && native_adreno_chunk_stats[4]==turned+1);   /* fell is the block's baseline:
-              * the fragmented system above is the first fallback, this turn is the second */
+              native_adreno_chunk_stats[3]==fell+3 && native_adreno_chunk_stats[4]==turned+1);   /* fell is the block's baseline:
+              * the fragmented system and the backoff after it are the first two fallbacks, this turn is the third */
         native_adreno_chunk_live=live0;
         NativeAdrenoMemory::setUnmappedUser(false);
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);

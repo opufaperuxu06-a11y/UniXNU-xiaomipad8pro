@@ -30,6 +30,7 @@ import shutil
 import struct
 import tarfile
 import tempfile
+import time
 import tomllib
 
 import account_recipe
@@ -41,9 +42,9 @@ import environment
 from environment import DIR, Environment
 import identity
 from layout import ALIGN, CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, LINUX_NAME, MACOS_NAME, MIB, NVRAM_NAME, SECTOR, SHARED_NAME, \
-    WINDOWS_NAME, Partition, Table, commands, mkfs_esp, need, parse, plan, plan_merge_shared, pool, shares, show, stock, \
-    validate, with_nvram
-from local import LocalFastboot, LocalSerial
+    TYPES, WINDOWS_NAME, Partition, Refusal, Table, commands, mkfs_esp, need, note, parse, plan, plan_merge_shared, pool, shares, show, \
+    stock, unknown_parts, validate, with_nvram
+from local import LocalFastboot, LocalSerial, kernel_name, read_uevent
 import macos_release
 import menu_config
 from network import parse_version
@@ -59,11 +60,13 @@ LOG = DIR + '/install.log'
 MENU = menu_config.MENU
 SCAN = 'EFI/UniXNU/scan'
 ESP_UPDATES = 'EFI/UniXNU/Update'   # on hidden ESP: primary userland update handoff (v1.2.0+)
-ESP_CACHE = 'EFI/UniXNU/Cache'      # on hidden ESP: temporary pre-reboot staged release cache, deleted after apply
+ESP_CACHE = 'EFI/UniXNU/Cache'      # on hidden ESP: the release staged before the reboot, deleted after apply but for uefi/
 UPDATES = 'piano-update'            # legacy Shared bridge for v1.0.0 / v1.1.0 -> v1.2.0 direct upgrades
 ESP_MOUNT, SHARED_MOUNT, LINUX_MOUNT = '/run/setup-esp', '/run/setup-shared', '/run/setup-linux'
 LINUX_SWITCH_ARCHIVE = 'var/lib/piano/switch/android'
 UPDATE_DOWNLOADS = '/run/piano/update-downloads'
+WRITTEN = frozenset({*TYPES, 'metadata'})   # the partitions of the disk with super that are erased, formatted or flashed, by name
+TABLE_BEFORE = '/run/piano/table-before.gpt'   # sgdisk's copy, to put back the table when the kernel does not take the new one
 HOOK_TOOL = Path(__file__).resolve().with_name('boot-hook.py')
 ASSEMBLY = Path(__file__).resolve().with_name('assembly.py')
 INSTALLER_MARK = b'piano.installer=1'   # on the installation environment's kernel command line
@@ -82,19 +85,75 @@ SYSTEM_SHARED_ENTRIES = frozenset({
     '.HFS+ Private Directory Data\r', '.journal', '.journal_info_block', '.DS_Store', '.kind',
 })
 
-# setup_server.fail() shows up to 300 characters on the error screen.
+# setup_server.fail() shows up to 420 characters on the error screen.
 ON_B = (
     'HyperOS 在 B 槽（未写入任何数据）：运行 fastboot --set-active=b && fastboot reboot 回到 HyperOS，'
     '在系统更新本地刷入完整包移至 A 槽后再装双系统；或仅装 macOS。 / '
     'Android is in slot B (nothing written): run fastboot --set-active=b && fastboot reboot, '
     'install the full ROM locally in Updater to move to slot A, or choose macOS.'
 )
+# {zh} and {en} are one of WAYS_BACK: the messages below name the button only when the error screen shows it.
 UPDATING = (
-    'HyperOS 系统更新尚未合并完（部分仍在 userdata，未写入任何数据）：请先回到 HyperOS（必要时 '
-    'fastboot --set-active=b && fastboot reboot），等更新完成后再试。 / '
-    'Android has not finished a system update on userdata (nothing written): '
-    'start Android, wait until the update finishes, then try again.'
+    'HyperOS 系统更新尚未合并完（部分仍在 userdata，未写入任何数据）：请{zh}，'
+    '进入澎湃桌面解锁亮屏等待 3–5 分钟（让后台更新合并落盘，可在「设置 → 我的设备 → 澎湃 OS」确认无待处理更新）'
+    '后再重新进入安装器。 / '
+    'Android has not finished a system update on userdata (nothing written): {en}, '
+    'unlock and keep the screen awake for 3-5 min until merging finishes, then try again.'
 )
+UPDATING_SNAPSHOTTED_TO_A = (
+    'HyperOS 更新已写入待启动快照，尚未首次进入 A 槽完成合并（未写入任何数据）：请{zh}，'
+    '进入澎湃桌面解锁亮屏等待 3–5 分钟（可在「设置 → 我的设备 → 澎湃 OS」确认无待处理更新）后再重新进入安装器。 / '
+    'Android has not finished a system update targeting slot A (nothing written): {en}, '
+    'unlock and keep the screen awake for 3-5 min so slot A finishes merging, then try again.'
+)
+UPDATING_WITHOUT_ANDROID = (
+    '澎湃 OS 有未合并完的系统更新，但平板当前的布局不含 Android，userdata 上的更新数据已不在，无法继续合并（本次未写入任何数据）：'
+    '请返回选择不含 Android 的布局；要装双系统，请先线刷澎湃 OS 官方完整包（勿选 lock）并进入一次桌面。 / '
+    'An Android update never finished, and the installed layout has no Android to finish it (nothing written): '
+    'choose a layout without Android, or flash the stock full ROM (never lock) and start it once before a dual boot.'
+)
+ACTIVE_B_SNAPSHOTTED_FROM_A = (
+    '澎湃 OS 后台下载了待重启更新并将活动槽位切到了 B（未写入任何数据）：请进 fastboot 运行 '
+    'fastboot --set-active=a && fastboot reboot 回到 A 槽（自动取消未启动的 B 槽快照）后再试；'
+    '或先完成更新并在系统更新本地刷入完整包移回 A 槽。 / '
+    'Only active slot A is supported (pending HyperOS OTA switched active slot to B; nothing written): '
+    'run fastboot --set-active=a && fastboot reboot to return to A (dropping the B snapshot), '
+    'or finish updating and flash full ROM to A.'
+)
+ACTIVE_B_ANDROID_A = (
+    '当前活动槽位为 B，但澎湃 OS 位于 A 槽（未写入任何数据）：请进 fastboot 运行 '
+    'fastboot --set-active=a 切回 A 槽后再启动安装器。 / '
+    'Only active slot A is supported (HyperOS is in slot A; nothing written): '
+    'run fastboot --set-active=a in fastboot, then boot the installer again.'
+)
+# No --set-active here: the merge is rewriting super, which both slots share.
+ACTIVE_B_UPDATING = (
+    '当前活动槽位为 B，且澎湃 OS 系统更新尚未合并完（未写入任何数据）：合并完成前请勿切换活动槽位；请{zh}，'
+    '解锁亮屏等待 3–5 分钟至更新完成，再在「系统更新」本地刷入完整包移至 A 槽后重试。 / '
+    'Only active slot A is supported, and an Android update is still merging (nothing written): '
+    'do not switch slots yet; {en}, keep it unlocked for 3-5 min until the update finishes, '
+    'then install the full ROM locally in Updater to move to slot A.'
+)
+ACTIVE_B_UNKNOWN = (
+    '当前活动槽位为 B，无法确认澎湃 OS 在哪个槽位（未写入任何数据）：保留双系统请{zh}，'
+    '若能进入，在「系统更新」本地刷入完整包移至 A 槽后再试；仅装 macOS（澎湃 OS 将无法启动）才运行 fastboot --set-active=a。 / '
+    'Only active slot A is supported (HyperOS slot unknown; nothing written): '
+    '{en}; if it starts, install the full ROM in Updater to move to slot A, '
+    'or, for macOS alone (HyperOS will not start again), run fastboot --set-active=a.'
+)
+ACTIVE_B = (
+    '当前活动槽位为 B，澎湃 OS 位于 B 槽（未写入任何数据）：保留双系统请{zh}，进入系统，'
+    '在「系统更新」本地刷入完整包移至 A 槽后再试；仅装 macOS（澎湃 OS 将无法启动）才运行 fastboot --set-active=a。 / '
+    'Only active slot A is supported (HyperOS is in slot B; nothing written): '
+    '{en}, then install the full ROM locally in Updater to move to slot A, '
+    'or, for macOS alone (HyperOS will not start again), run fastboot --set-active=a.'
+)
+# How to start the Android of the active slot from the error screen, by what is there; {slot} is that slot.
+WAYS_BACK = {
+    'button': ('直接点击下方「重启到澎湃 OS」', 'tap "Reboot to Android"'),
+    'power': ('点击「关机」后按电源键开机', 'tap "Power off", turn the tablet on again'),
+    'boot': ('用 fastboot 刷回同版本原厂 boot_{slot} 后重启', 'flash the stock boot_{slot} image and reboot'),
+}
 UPDATING_AFTER_ERASE = (
     '上次中断的旧版安装已清空 userdata，当时未合并完的澎湃 OS 更新无法继续：请先尝试重启进入澎湃 OS；'
     '若无法进入，请返回选择「仅安装 macOS」，或线刷澎湃 OS 官方完整包（勿选 lock）后再装双系统。 / '
@@ -104,6 +163,39 @@ UPDATING_AFTER_ERASE = (
 UNFINISHED = (
     'Android has not finished a system update, and this erases the part of it on userdata: '
     'Android will not start again until its full package has been flashed'
+)
+NOT_THE_ENVIRONMENT = (
+    '当前系统不是本项目的安装环境（未写入任何数据）：请用发布包里的 install.cmd / install.sh 重新启动安装器。 / '
+    'This is not the installation environment (nothing was written): start the installer again with install.cmd or install.sh '
+    'of the release'
+)
+WRONG_TABLET = (
+    '这台设备不是小米平板 8 Pro（piano）（未写入任何数据）：本安装器只支持这一款，请重启退出。 / '
+    'This is not a Xiaomi Pad 8 Pro (piano) (nothing was written): the installer supports no other tablet; restart to leave'
+)
+GPT_CHANGED = ('分区表在检查之后变了（安装程序还没有改分区表）：请关机后重新启动安装程序再试 / '
+               'The partition table changed after the check (the installer has not written it yet): power off, start the installer again '
+               'and retry')
+GPT_WRITTEN_WRONG = ('写入的分区表读回后与计划不一致，安装已停止：请不要拔线，直接重新运行安装程序；仍然出现时，用官方完整线刷包恢复澎湃 OS（切勿选择 lock） / '
+                     'The partition table that was written reads back differently, and the installation stopped: start the installer again; '
+                     'if this comes back, flash the official full HyperOS package (never "lock")')
+READS_BACK = ('写入 EFI 分区的 {0} 读回后不一致，安装已停止：请重新启动安装程序再试 / {0} reads back differently, and the installation stopped: start '
+              'the installer again and retry')
+NO_BACKUP = ('EFI 分区里没有原始安卓的备份（未写入任何数据）：请刷官方完整包恢复澎湃 OS（切勿选择 lock） / The ESP holds no backup of the original '
+             'Android (nothing was written): flash the official full HyperOS package (never "lock")')
+NOT_FROM_BACKUP = ('{0}（未写入任何数据）：请刷官方完整包恢复澎湃 OS（切勿选择 lock） / {1} (nothing was written): flash the official full HyperOS '
+                   'package (never "lock")')
+NO_IDENTITY = ('EFI 分区里没有可读的本机标识，更新和重装都要靠它保留你的钥匙串（未写入任何数据）：请先在 macOS 里备份文件，再选择“安装”（会清空 macOS） / '
+               'The EFI volume holds no readable identity of this tablet, which an update and a reinstallation keep (nothing was written). '
+               'Back up your files in macOS, then choose install, which erases macOS')
+STORAGE_IN_USE = (
+    '平板存储仍被上一次操作占用（本次未写入任何数据）：请关机后重新启动安装器再试。 / '
+    'The storage is still in use by an earlier step (nothing was written this time): power off, start the installer again and retry'
+)
+DISK_HELD = (
+    '平板存储正被占用，系统内核无法换用新的分区表，安装已在清除数据之前停止（分区表和你的数据都没有改动）：请关机后重新启动安装器再试。 / '
+    'The storage is in use, so the kernel cannot take the new partition table, and the installation stopped before erasing anything '
+    '(the partition table and your data are unchanged): power off, start the installer again and retry'
 )
 NO_ANDROID_KERNEL = (
     '未在平板（boot_a / boot_b / ESP）检测到任何澎湃 OS 启动内核（未写入任何数据）：'
@@ -143,6 +235,9 @@ def attribute(path):
 class Events:
     """What the setup server shows; the transactions call it as they go."""
 
+    def report(self, text):
+        print(text, flush=True)
+
     def step(self, name):
         pass
 
@@ -154,9 +249,14 @@ class Events:
 
 
 class TabletInstaller(Environment):
-    boot_unmarked = False
+    boot_note = None   # boot_slot.request()'s
+    replaces_backup = False   # whether backup() found an Android newer than the ESP's backup
+    active_slot = 'a'
     android = 'a'
     wanted = '-'
+    vab = 'none'
+    slot_whole = ''
+    slots_line = ''
 
     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
                  assembly=None, account=None, target_release=None, sizes=None, auto_continue=None, keep_shared=None):
@@ -169,7 +269,7 @@ class TabletInstaller(Environment):
         self.target_release = target_release
         self.auto_continue = auto_continue
         self.keep_shared = keep_shared
-        self._legacy_esp_shared_bridge = False
+        self._legacy_esp_shared_bridge = self.shared_needed = False
         self.assembly_module = assembly
         self.outputs = {}
         self.state = {}
@@ -199,24 +299,63 @@ class TabletInstaller(Environment):
     # What the tablet holds now.
 
     def connect(self):
-        need(self.fb.variable('current-slot') == board.SLOT, 'Only active slot A is supported')
+        current_slot = self.fb.variable('current-slot')
         raw = self.channel.run('installer-device inspect')
         words = self.path('/proc/cmdline').read_text().split()
-        need(INSTALLER_MARK.decode() in words, 'Not running the installation environment')
-        need(re.search(r'^MODEL=(.*)$', raw, re.M), 'Wrong tablet model')
-        need(board.COMPATIBLE in re.search(r'^MODEL=(.*)$', raw, re.M)[1].split(), 'Wrong tablet model')
-        mounts = raw.partition('\nMOUNTS\n')[2]
-        need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
-        slots_match = re.search(r'^SLOTS active=(\S+) android=(\S+) vendor_boot_a=(\S+)$', raw, re.M)
-        need(slots_match, 'The installer environment did not report the slots')
-        active, self.android, self.wanted = slots_match.groups()
-        need(active == board.SLOT, 'Only active slot A is supported')
+        need(INSTALLER_MARK.decode() in words, NOT_THE_ENVIRONMENT, 'environment')
+        model = re.search(r'^MODEL=(.*)$', raw, re.M)
+        need(model and board.COMPATIBLE in model[1].split(), WRONG_TABLET, 'tablet-model', compatible=model and model[1].strip())
+        raw = self.release_mounts(raw)
+        slots_line_match = re.search(r'^SLOTS (.*)$', raw, re.M)
+        slot_fields = dict(item.split('=', 1) for item in slots_line_match[1].split() if '=' in item) if slots_line_match else {}
+        if not {'active', 'android', 'vendor_boot_a'} <= slot_fields.keys():   # an older environment, or a check that ended early
+            note('slots-line', fields='+'.join(sorted(slot_fields)))
+        self.slots_line = 'SLOTS ' + slots_line_match[1].strip() if slots_line_match else f'SLOTS active={current_slot} android=unknown'
+        slot_fields = {'active': current_slot, 'android': 'unknown', 'vendor_boot_a': '-', **slot_fields}
+        active = slot_fields['active']
+        self.active_slot = active if active != board.SLOT else current_slot
+        self.android = slot_fields['android']
+        self.wanted = slot_fields['vendor_boot_a']
+        self.vab = slot_fields.get('vab', 'none')
+        self.slot_whole = slot_fields.get('whole', '')
         self.raw = raw
         self.model = board.MODEL
+        if current_slot != board.SLOT or active != board.SLOT:
+            try:
+                self.table = parse(raw)
+                self.existing = validate(self.table)
+            except ValueError:
+                self.table = None
+                self.existing = None
+            self.events.report(self.slots_line)
+            raise Refusal(self._active_slot_b_message(), 'active-slot-b', **self._slots_seen())
         self.table = parse(raw)
         self.existing = validate(self.table)
+        unknown_parts(self.table)
+        if self.kernel_differs(self.table):   # by partition numbers and names, the writes would go to the places of an earlier table
+            stock_firmware.release(self.channel)
+            left = self.kernel_differs(self.table, stock_firmware.TRIES)
+            need(not left, STORAGE_IN_USE, 'kernel-table', partitions='+'.join(left))
         print(f'Model: {self.model["product"]}\nDisk: {self.table.sectors} sectors')
         show(self.table)
+        self.events.report(self.slots_line)
+
+    def release_mounts(self, raw):
+        """RAW, `installer-device inspect`'s report, once nothing of the storage is mounted. A step that failed or ran into its time limit can
+        leave a mount of its own: those are taken away. persist is on another disk and was mounted read-only: it may stay."""
+        def mounted(raw):
+            return re.findall(r'^/dev/(?:sd|disk/)\S* (\S+)', raw.partition('\nMOUNTS\n')[2], re.M)
+        if left := [point for point in mounted(raw) if point.startswith(('/run/', '/tmp/'))]:
+            for point in reversed(left):
+                try:
+                    self.channel.run(f'umount {shlex.quote(point)}')
+                except RuntimeError:
+                    pass
+            note('stale-mounts', points='+'.join(left))
+            raw = self.channel.run('installer-device inspect')
+        left = [point for point in mounted(raw) if point != '/run/persist']
+        need(not left, STORAGE_IN_USE, 'storage-mounted', points='+'.join(left))
+        return raw
 
     def path(self, name):
         return self.channel.path(name)
@@ -240,13 +379,16 @@ class TabletInstaller(Environment):
     def check_power(self):
         battery, charging = self.power()
         need(battery is None or battery >= MIN_BATTERY or charging,
-             f'Battery at {battery}% and not charging: connect a charger (at least {MIN_BATTERY}% without one)')
+             f'电量 {battery}% 且未在充电（本次未写入任何数据）：请接上充电器后重试（不接充电器时至少需要 {MIN_BATTERY}%）。 / '
+             f'Battery at {battery}% and not charging (nothing was written this time): connect a charger and try again '
+             f'(at least {MIN_BATTERY}% without one)', 'battery', percent=battery)
 
     def device(self, name, table=None):
         return CFG['disk'] + str((table or self.table).part(name).number)
 
     def has_esp(self, table=None):
-        return (table or self.table).has(ESP_NAME)
+        tbl = table or getattr(self, 'table', None)
+        return bool(tbl and tbl.has(ESP_NAME))
 
     @contextmanager
     def mounted(self, device, point, kind, options):
@@ -262,7 +404,9 @@ class TabletInstaller(Environment):
         if self.esp_checked:
             return
         # The kernel must see the planned ESP here. An exclusive open excludes mounted filesystems during repair.
-        need(self.path(self.fb.device(ESP_NAME)).samefile(self.path(device)), 'The kernel sees the ESP on another partition')
+        need(self.path(self.fb.device(ESP_NAME)).samefile(self.path(device)),
+             'EFI 分区与内核看到的不一致：请关机后重新启动安装程序再试 / The kernel sees the ESP on another partition: power off, start the '
+             'installer again and retry', 'esp-device')
         claim = os.open(self.path(device), os.O_RDONLY | os.O_EXCL)
         try:
             # fsck.fat returns 1 when it corrected errors.
@@ -273,8 +417,9 @@ class TabletInstaller(Environment):
 
     def need_writable(self, root):
         if os.statvfs(root).f_flag & os.ST_RDONLY:
-            raise RuntimeError('ESP is read-only. The kernel logged: ' +
-                               self.channel.run("dmesg | grep -E 'FAT-fs|I/O error' | tail -n 3"))
+            raise RuntimeError('EFI 分区变成只读，写不进去：请关机后重新启动安装程序再试 / ESP is read-only: power off, start the installer '
+                               'again and retry. The kernel logged: ' +
+                               self.channel.run("dmesg | grep -E 'FAT-fs|I/O error' | tail -n 3 || true"))
 
     @contextmanager
     def esp(self, write=False, table=None):
@@ -408,11 +553,15 @@ class TabletInstaller(Environment):
         want_keep = policy['default_keep'] if self.keep_shared is None else bool(self.keep_shared)
         if want_keep:
             return with_nvram(self.table), None
-        need(policy['can_merge'], policy['reason'] or 'shared_data cannot be merged safely on this partition layout')
-        need(policy['mount_ok'], 'shared_data could not be mounted read-only to check for user files; keep Shared or back it up')
+        keep = '未写入任何数据，请返回并选择保留 Shared', 'nothing was written, go back and choose Keep Shared'
+        need(policy['can_merge'], f'Shared 分区无法安全合并（{keep[0]}） / ' +
+             (policy['reason'] or 'shared_data cannot be merged safely on this partition layout') + f' ({keep[1]})', 'shared-merge')
+        need(policy['mount_ok'], f'Shared 分区打不开，无法确认里面有没有你的文件（{keep[0]}） / shared_data could not be mounted read-only to '
+             f'check for user files ({keep[1]})', 'shared-mount')
         need(policy['user_bytes'] <= MAX_SHARED_MIGRATE_BYTES,
+             f'Shared 里有 {policy["user_bytes"] >> 20} MiB 你的文件，超过可自动搬移的 {MAX_SHARED_MIGRATE_BYTES >> 20} MiB（{keep[0]}，或先移走文件） / '
              f'Shared holds {policy["user_bytes"] >> 20} MiB of user files (> {MAX_SHARED_MIGRATE_BYTES >> 20} MiB safe migration '
-             'limit); move those files or choose Keep Shared')
+             f'limit) ({keep[1]}, or move those files first)', 'shared-files', mib=policy['user_bytes'] >> 20)
         migrated_tar = self.work / SHARED_MIGRATED_TAR
         migrated_tar.unlink(missing_ok=True)
         if policy['has_user_files']:
@@ -514,8 +663,11 @@ class TabletInstaller(Environment):
         fs_type = self.channel.run(f'blkid -o value -s TYPE {dev}').strip()
         if fs_type == 'ext4':
             self.channel.run('blockdev --setrw ' + CFG['disk'])
-            self.channel.run(f'e2fsck -pf {dev}')
-            self.channel.run(f'resize2fs {dev}')
+            try:   # 1: errors found and corrected. Linux works at its old size too, and resize2fs can be run in it later
+                self.channel.run(f'e2fsck -pf {dev} || [ $? -eq 1 ]')
+                self.channel.run(f'resize2fs {dev}')
+            except RuntimeError as error:
+                note('linux-not-grown', error=str(error)[-200:])
 
     def read_esp(self):
         """The installer's state and backup record, the installed VERSION and whether the ESP has this tablet's identity: {} without an
@@ -547,7 +699,7 @@ class TabletInstaller(Environment):
                     found['environment'] = False
                 else:
                     found['environment'] = all((root / directory / name).is_file() for name in environment.ENV)
-                if 'backup' in found:
+                if found.get('backup'):   # images without a readable record have no hashes to be checked against
                     android = root / BACKUP / 'android'
                     found['android'] = all((android / (name + '.img')).is_file() for name in TRIPLET)
                 return found
@@ -610,14 +762,33 @@ class TabletInstaller(Environment):
             self.channel.run('sync')
             return record
 
+    def can_reboot_android(self):
+        """Whether a plain restart, with reboot_to_android() before it, starts Android: the condition of the error screen's button
+        and of the messages that name it."""
+        try:
+            layout = self.installed_layout()
+            if self.active_slot == 'b':
+                return not self.vab.startswith('snapshotted:src_a') and self.android != 'a' and layout is None and \
+                    self.slot_boot_has_android('b')
+            if self.active_slot != 'a' or self.android == 'b':
+                return False
+            return self.slot_boot_has_android('a') if layout is None else 'android' in LAYOUT_SYSTEMS[layout]
+        except Exception:
+            return False
+
     def reboot_to_android(self):
-        """Boot into Android once to charge, without writing UFS partitions or requiring MIN_BATTERY."""
+        """Boot into Android once, without writing UFS partitions or requiring MIN_BATTERY."""
         layout = self.installed_layout()
         esp = self.read_esp()
         need(layout is None or 'android' in LAYOUT_SYSTEMS.get(layout, ()) or 'android' in esp.get('menu', ()),
-             'Android is not installed on this tablet')
+             '平板上没有安装安卓 / Android is not installed on this tablet', 'no-android', layout=layout)
         if layout is not None:
-            self.channel.run('installer-device set-next-boot android')
+            dev = self.path('/dev/disk/by-partlabel/boot_a')
+            whole, hooked = self.inspect_boot(dev) if dev.exists() else (False, None)
+            # Only a whole boot image without the selector starts Android by itself. One that cannot be validated (APatch,
+            # KernelSU and Magisk repack it without a valid AVB footer) may still hold the selector, which needs the flag.
+            if not whole or hooked is not None:
+                self.channel.run('installer-device set-next-boot android')
 
     @staticmethod
     def installed_identity(root, folder):
@@ -692,7 +863,7 @@ class TabletInstaller(Environment):
             dst.flush()
             os.fsync(dst.fileno())
         staged.replace(target)
-        need(digest(target) == want, f'{rel} reads back differently')
+        need(digest(target) == want, READS_BACK.format(rel), 'esp-file', file=rel)
 
     def put_bytes(self, root, rel, data):
         if self.work.is_dir():
@@ -714,7 +885,7 @@ class TabletInstaller(Environment):
             dst.flush()
             os.fsync(dst.fileno())
         staged.replace(target)
-        need(digest(target) == want, f'{rel} reads back differently')
+        need(digest(target) == want, READS_BACK.format(rel), 'esp-file', file=rel)
 
     def put_state(self, root):
         self.put_bytes(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
@@ -753,7 +924,8 @@ class TabletInstaller(Environment):
         for name in TRIPLET:
             size = re.search(r'^' + name + r' (\d+)$', text, re.M)
             sha = re.search(r'^([a-f0-9]{64})\s+/dev/disk/by-partlabel/' + name + r'$', text, re.M)
-            need(size and sha, f'Missing full-partition identity for {name}')
+            need(size and sha, f'无法读取 {name} 分区（未写入任何数据）：请关机后重新启动安装程序再试 / Missing full-partition identity for {name} '
+                 '(nothing was written): power off, start the installer again and retry', 'boot-partition-read', name=name)
             result[name] = {'bytes': int(size[1]), 'sha256': sha[1]}
         return result
 
@@ -820,6 +992,11 @@ class TabletInstaller(Environment):
         except RuntimeError:
             return False
 
+    def slot_boot_has_android(self, slot='a'):
+        """Whether boot_<slot> holds an Android Linux kernel that ABL can boot directly."""
+        dev = self.path(f'/dev/disk/by-partlabel/boot_{slot}')
+        return dev.exists() and bool(self.original_boot(dev) or self.android_boot(dev))
+
     def has_usable_android_boot(self, esp=None):
         """Whether any read-only source on this tablet (ESP backup, boot_a, boot_b or linux_rootfs switch archive) holds
         an Android Linux kernel."""
@@ -850,7 +1027,8 @@ class TabletInstaller(Environment):
         5a) rooted/modified Android boot_a or boot_b (hooks Android kernel without restore-android backup), or
         5b) standalone UEFI boot_a for non-Android layouts when no Android kernel exists anywhere on the tablet."""
         info, backup = self.boot_info(), self.work / 'backup'
-        need(not backup.exists(), 'This session has made a backup already; restart the tablet and try again')
+        need(not backup.exists(), '本次启动已经做过一次备份：请重启平板再试 / This session has made a backup already; restart the '
+             'tablet and try again', 'backup-exists')
         backup.mkdir(parents=True)
         self.channel.run('sgdisk --backup=/run/gpt.bin ' + CFG['disk'])
         self.channel.download('/run/gpt.bin', backup / 'gpt.bin')
@@ -862,16 +1040,21 @@ class TabletInstaller(Environment):
             path = current / (name + '.img')
             self.channel.download('/dev/disk/by-partlabel/' + name, path)
             need(path.stat().st_size == info[name]['bytes'] and digest(path) == info[name]['sha256'],
-                 f'Incomplete {name} backup; refusing writes')
+                 f'{name} 两次读出的内容不一致（未写入任何数据）：请关机后重新启动安装程序再试 / Incomplete {name} backup; refusing writes '
+                 '(nothing was written): power off, start the installer again and retry', 'backup-read', name=name)
         self.android_kernel_boot = None
         original = source = None
         slot_b_dir = self.work / 'slot-b-triplet'
         linux_dir = self.work / 'linux-triplet'
         has_slot_b = has_linux_archive = False
-        if esp.get('android'):
-            original, source = self.load_backup()[0] / 'android', 'esp'
-        elif self.original_boot(current / 'boot_a.img'):
+        # A boot_a nothing of ours is in was written by Android after the backup on the ESP: its full package, or its update. The Android on
+        # the tablet goes with that one, and restore-android goes back to it.
+        if self.original_boot(current / 'boot_a.img'):
             original, source = current, 'current'
+            if esp.get('android'):
+                self.replaces_backup = self.load_backup()[1].get('android') != {name: info[name] for name in TRIPLET}
+        elif esp.get('android'):
+            original, source = self.load_backup()[0] / 'android', 'esp'
         else:
             has_slot_b = self.read_slot_b_triplet(slot_b_dir, info, current)
             if has_slot_b and self.original_boot(slot_b_dir / 'boot_a.img'):
@@ -892,12 +1075,14 @@ class TabletInstaller(Environment):
             if self.android_kernel_boot is not None:
                 print('WARNING No untouched original Android boot is on this tablet; restore-android stays unavailable', flush=True)
             else:
-                need('android' not in LAYOUT_SYSTEMS.get(self.args.layout or '', ()), NO_ANDROID_KERNEL)
+                need('android' not in LAYOUT_SYSTEMS.get(self.args.layout or '', ()), NO_ANDROID_KERNEL, 'no-android-kernel')
                 print('WARNING No Android boot kernel is on this tablet; writing standalone UEFI boot_a', flush=True)
         record = {}
         for name in TRIPLET if original else ():
             path = android / (name + '.img')
-            need((original / path.name).stat().st_size == info[name]['bytes'], f'The backup\'s {name} has another size')
+            need((original / path.name).stat().st_size == info[name]['bytes'], f'备份里的 {name} 大小不对（未写入任何数据）：请先刷官方完整包（切勿选择 lock），再重新安装 / '
+                 f'The backup\'s {name} has another size (nothing was written): flash the official full package (never "lock"), then '
+                 'install again', 'backup-size', name=name)
             shutil.copyfile(original / path.name, path)
             record[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)}
         (backup / 'backup.json').write_text(json.dumps(dict(
@@ -906,12 +1091,15 @@ class TabletInstaller(Environment):
         return json.loads((backup / 'backup.json').read_text())
 
     def esp_backup(self, root):
-        """Keep the first backup an installation made on this tablet: the one restore-android goes back to. A fresh ESP gets
+        """Keep the first backup an installation made of the Android on this tablet: the one restore-android goes back to. A fresh ESP gets
         back the one it held."""
-        if (root / BACKUP / 'backup.json').is_file():
-            return
         first = self.work / 'esp-backup'
-        source = first if first.is_dir() else self.work / 'backup'
+        if self.replaces_backup:
+            note('android-newer-than-backup')
+            (root / BACKUP / 'backup.json').unlink(missing_ok=True)   # until the new one is whole there is none
+        elif fields(root / BACKUP / 'backup.json'):
+            return
+        source = first if first.is_dir() and not self.replaces_backup else self.work / 'backup'
         paths = sorted(p for p in source.rglob('*') if p.is_file())
         for path in sorted(paths, key=lambda p: p.name == 'backup.json'):   # the record last: with it, the backup is whole
             rel = path.relative_to(source).as_posix()
@@ -925,22 +1113,19 @@ class TabletInstaller(Environment):
         target = self.work / 'esp-backup'
         shutil.rmtree(target, ignore_errors=True)
         with self.esp() as root:
-            need((root / BACKUP / 'backup.json').is_file(), 'The ESP holds no backup of the original Android')
+            need((root / BACKUP / 'backup.json').is_file(), NO_BACKUP, 'no-backup')
             shutil.copytree(root / BACKUP, target)
-        return target, json.loads((target / 'backup.json').read_text())
+        record = fields(target / 'backup.json')
+        need(record, NOT_FROM_BACKUP.format('备份的记录已损坏', 'The record of the backup is damaged'), 'backup-record')
+        return target, record
 
-    def check_aux_boot(self, record):
-        """Android starts with init_boot_a and vendor_boot_a, which no installation writes."""
+    @staticmethod
+    def check_aux_boot(record):
+        """Android starts with init_boot_a and vendor_boot_a, which no installation writes: rooting changes the first, and they stay as
+        they are. write_boot() takes the kernel that goes with them."""
         changed = [name for name in ('init_boot_a', 'vendor_boot_a') if record['current'][name]['sha256'] != record['android'][name]['sha256']]
-        if not changed:
-            return
-        if record.get('android_source') == 'slot_b':
-            vendor_a = self.work / 'backup/current/vendor_boot_a.img'
-            if self.wanted == '-' or (vendor_a.is_file() and slots.goes_with(vendor_a, self.wanted)):
-                return
-            print(f'WARNING {", ".join(changed)} differ from slot B backup; slot A partitions stay as they are', flush=True)
-            return
-        need(not changed, f'{", ".join(changed)} differ from the original Android; restore Android first, or choose a layout without it')
+        if changed:
+            note('boot-partitions-changed', names='+'.join(changed), backup=record['android_source'])
 
     def holds_android(self):
         """Whether userdata belongs to an Android that starts: stock layout, or an installed layout that kept Android."""
@@ -959,23 +1144,52 @@ class TabletInstaller(Environment):
     def _slot_a_whole(self):
         return slots.whole(lambda name: self.path('/dev/disk/by-partlabel/' + name), 'a')
 
+    def _with_way_back(self, message):
+        """MESSAGE with the way to start the active slot's Android that the error screen really offers."""
+        if self.can_reboot_android():
+            way = 'button'
+        else:
+            way = 'power' if self.slot_boot_has_android(self.active_slot) else 'boot'
+        zh, en = (text.format(slot=self.active_slot) for text in WAYS_BACK[way])
+        return message.format(zh=zh, en=en)
+
+    def _slots_seen(self):
+        return dict(active=self.active_slot, android=self.android, vab=self.vab, whole=self.slot_whole)
+
+    def _active_slot_b_message(self):
+        if self.vab.startswith('snapshotted:src_a') and self.slot_whole.startswith('a:1'):   # else slot A may not start any more
+            return ACTIVE_B_SNAPSHOTTED_FROM_A
+        if self.android == 'updating' or self.vab.startswith('merging'):
+            return self._with_way_back(ACTIVE_B_UPDATING)
+        if self.android == 'a':
+            return ACTIVE_B_ANDROID_A
+        return self._with_way_back(ACTIVE_B if self.android == 'b' else ACTIVE_B_UNKNOWN)
+
+    def _updating_message(self):
+        if not self.holds_android():
+            return UPDATING_WITHOUT_ANDROID
+        return self._with_way_back(UPDATING_SNAPSHOTTED_TO_A if self.vab.startswith('snapshotted:src_b') else UPDATING)
+
     def check_slot(self, android, keep, esp=None):
         """Whether the Android of a layout that includes ANDROID starts afterwards from slot A without userdata (unless KEEP).
         Slot B's boot partitions are never written."""
+        if self.slots_line:
+            self.events.report(self.slots_line)
         if android and not keep:
-            need(self.android != 'b', ON_B)
+            need(self.android != 'b', ON_B, 'android-in-slot-b', **self._slots_seen())
             if self.android == 'updating':
                 if self._interrupted_install_erased_userdata(esp):
                     if self._slot_a_whole() is True:
                         print('misc holds a stale Virtual-A/B record after userdata was already formatted; '
                               'slot A in super is whole, proceeding', flush=True)
                         return
-                    raise ValueError(UPDATING_AFTER_ERASE)
-                raise ValueError(UPDATING)
+                    raise Refusal(UPDATING_AFTER_ERASE, 'android-updating-erased', **self._slots_seen())
+                raise Refusal(self._updating_message(), 'android-updating', **self._slots_seen())
         if android and self.android == 'b':
             print('Android is in slot B: its entry in the boot menu does not start it', flush=True)
         elif android and self.android == 'unknown':
-            print('Which slot Android is in could not be confirmed; slot A is assumed', flush=True)
+            print('Which slot Android is in could not be confirmed; slot A is assumed. If Android does not start afterwards, '
+                  'flash its full package', flush=True)
         elif not android and self.android == 'updating' and self.holds_android():
             print(UNFINISHED, flush=True)
 
@@ -983,13 +1197,16 @@ class TabletInstaller(Environment):
         """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
         already on the disk as it was saved, the stock one. The protected entries stay as they are, as an Android update
         changes their types and flags."""
-        need(record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid, 'Backup belongs to a different tablet or disk')
-        need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
+        need(record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid,
+             NOT_FROM_BACKUP.format('备份属于另一台平板或另一块存储', 'Backup belongs to a different tablet or disk'), 'backup-owner')
+        need(digest(backup / 'table.txt') == record['table_sha256'],
+             NOT_FROM_BACKUP.format('备份里的分区表已损坏', 'GPT backup differs from saved record'), 'backup-table')
         saved = parse((backup / 'table.txt').read_text())
         kind = validate(saved)
         kept = len(board.PROTECTED)
         place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:kept]]  # noqa: E731
-        need(place(saved) == place(self.table), 'Protected partitions differ from backup')
+        need(place(saved) == place(self.table),
+             NOT_FROM_BACKUP.format('系统分区的位置与备份时不同', 'Protected partitions differ from backup'), 'backup-partitions')
         saved.parts[:kept] = self.table.parts[:kept]
         target = stock(saved) if kind.endswith('macos') else saved
         if target.last != self.table.last:
@@ -999,25 +1216,34 @@ class TabletInstaller(Environment):
 
     def restore_images(self, backup, record):
         """The directory of the boot images that go with the Android in slot A; None for one in slot B, which has its own."""
+        if self.slots_line:
+            self.events.report(self.slots_line)
         if self.android == 'updating':
-            need(not self.holds_android() or self._interrupted_install_erased_userdata(), UPDATING)
+            need(not self.holds_android() or self._interrupted_install_erased_userdata(), self._updating_message(),
+                 'android-updating', **self._slots_seen())
             print(UNFINISHED, flush=True)
         if self.android == 'b':
             return None
+        if not self.args.android_backup and self.original_boot(self.path('/dev/disk/by-partlabel/boot_a')):
+            note('boot-is-androids-own')   # its full package put it there, with the boot partitions that go with it
+            return None
         images = self.args.android_backup or backup / 'android'
-        need(self.args.android_backup or record.get('android_source'), 'The backup holds no original Android boot')
+        need(self.args.android_backup or record.get('android_source'),
+             NOT_FROM_BACKUP.format('备份里没有原始安卓启动镜像', 'The backup holds no original Android boot'), 'backup-no-boot')
         for name in TRIPLET:
             path = images / (name + '.img')
             need(path.is_file() and path.stat().st_size == record['current'][name]['bytes'],
-                 f'{path} is not an image of the whole partition')
+                 NOT_FROM_BACKUP.format(f'{path.name} 不是完整的分区镜像', f'{path.name} is not an image of the whole partition'),
+                 'backup-image', name=name, bytes=path.stat().st_size if path.is_file() else 0)
             need(self.args.android_backup or digest(path) == record['android'][name]['sha256'],
-                 'Original Android triplet backup differs')
+                 NOT_FROM_BACKUP.format('备份的安卓启动镜像已损坏', 'Original Android triplet backup differs'), 'backup-image', name=name)
         vendor = images / 'vendor_boot_a.img'
         fits = self.wanted == '-' or slots.goes_with(vendor, self.wanted) or \
             digest(vendor) == digest(self.path('/dev/disk/by-partlabel/vendor_boot_a'))
         need(fits,
-             'Android was updated after this backup was made, and the boot images in the backup do not fit the updated system; '
-             'nothing was written')
+             NOT_FROM_BACKUP.format('备份之后安卓更新过，备份的启动镜像与现在的系统不匹配',
+                                    'Android was updated after this backup was made, and the boot images in the backup do not fit the '
+                                    'updated system'), 'backup-older-than-android')
         if self.wanted == '-':
             print('Verification is off, so whether these boot images fit the installed Android could not be checked. '
                   'If it does not start, flash its full package', flush=True)
@@ -1036,9 +1262,9 @@ class TabletInstaller(Environment):
             self.channel.download('/run/sensors/persist.tar', stage / 'persist.tar')
             with stock_firmware.stock(self.channel) as reader:
                 return sensors.build(text, stage, reader)
-        except (RuntimeError, ValueError, tarfile.TarError) as error:
+        except Exception as error:   # whatever it is: no part of this is needed to install or to start
             shutil.rmtree(stage, ignore_errors=True)
-            print('WARNING No sensor pack was built: ' + ' '.join(str(error).split()), flush=True)
+            print(f'WARNING No sensor pack was built: {type(error).__name__}: ' + ' '.join(str(error).split()), flush=True)
             print('WARNING macOS works without it, but automatic brightness and automatic rotation stay off. The next update tries again',
                   flush=True)
             return None
@@ -1054,7 +1280,8 @@ class TabletInstaller(Environment):
         """The Wi-Fi address this tablet left the factory with, which Android keeps in persist; None when it has none there."""
         try:
             address = self.channel.run('piano-net address', timeout=60, quiet=True).strip()
-        except RuntimeError:
+        except Exception as error:
+            print(f'piano-net address: {type(error).__name__}', flush=True)
             address = ''
         if re.fullmatch(r'[0-9a-f]{12}', address):
             return address
@@ -1067,8 +1294,7 @@ class TabletInstaller(Environment):
         with self.esp() as root:
             menu = menu_config.adopt((root / MENU).read_bytes().decode()) if (root / MENU).is_file() else ''
             data = self.installed_identity(root, menu and menu_config.macos_folder(menu))
-        need(data is not None, 'The EFI volume holds no readable identity of this tablet, which a reinstallation of macOS keeps; nothing was '
-             'written. Choose install')
+        need(data is not None, NO_IDENTITY, 'identity')
         self.adopt_identity(data, True)
         if menu:
             (self.work / 'kept').mkdir(exist_ok=True)
@@ -1094,7 +1320,9 @@ class TabletInstaller(Environment):
         metadata = fields(RELEASE)
         return self.assembly()['Release'](
             identity=identity.load(self.identity_file().read_bytes()), hw_serial=self.args.serial, menu=menu, shell=self.channel,
-            out=out, progress=self.transferred, status=self.events.status, source=metadata.get('assets'), archive_sizes=metadata.get('archive_sizes'))
+            out=out, progress=self.transferred, status=self.events.status, source=metadata.get('assets'),
+            # The environment on the ESP can be another build of this version, with archives of its own.
+            **(dict(sums=self.release_sums) if self.release_sums else dict(archive_sizes=metadata.get('archive_sizes'))))
 
     def menu_for(self, text, shipped=''):
         """assembly.Release's MENU over TEXT, the menu there is. The user's changes of the macOS entry's arguments are carried: SHIPPED is
@@ -1141,15 +1369,25 @@ class TabletInstaller(Environment):
         """Stop before anything is written when FILES do not fit on the volume at ROOT beside what it holds."""
         disk = os.statvfs(root)
         blocks = 8 + sum(-(-Path(path).stat().st_size // disk.f_frsize) for path in files)   # and their directories
-        need(blocks <= disk.f_bavail, f'This version\'s files take {blocks * disk.f_frsize >> 20} MiB on {root.name.removeprefix("setup-")}, '
-             f'which has {disk.f_bavail * disk.f_frsize >> 20} MiB free; the installed version stays as it is')
+        name, takes, free = root.name.removeprefix('setup-'), blocks * disk.f_frsize >> 20, disk.f_bavail * disk.f_frsize >> 20
+        need(blocks <= disk.f_bavail, f'{name} 分区空间不足：新版本需要 {takes} MiB，只剩 {free} MiB；已安装的版本保持不变。请在 macOS 里删掉该分区上'
+             f'自己放的文件再试 / This version\'s files take {takes} MiB on {name}, which has {free} MiB free; the installed version stays as it '
+             'is. Delete files of your own there and try again', 'room', volume=name, takes=takes, free=free)
+
+    def make_room(self, root, files):
+        try:
+            self.room(root, files)
+        except ValueError:
+            shutil.rmtree(root / ESP_CACHE, ignore_errors=True)   # copies of downloads: only a next update is slower without them
+            self.room(root, files)
 
     def put_files(self, root, files):
         """This version's files in their places, and once they are all on the disk the menu that names them, in one rename."""
         files = dict(files)
         menu = files.pop(MENU)
         self.drop_payloads(root)
-        self.room(root, [path for rel, path in files.items() if not (root / rel).is_file()])
+        new = [path for rel, path in files.items() if not (root / rel).is_file()]
+        self.make_room(root, new)
         self.events.status('esp', 0, len(files))
         for count, (rel, path) in enumerate(files.items(), 1):
             self.put(root, rel, path)
@@ -1164,7 +1402,7 @@ class TabletInstaller(Environment):
         version = made['version']
         place = root / rel_dir
         if whole:
-            self.room(root, [made['userland'][name] for name in ('package', 'apply')])
+            self.make_room(root, [made['userland'][name] for name in ('package', 'apply')])
             names = ('package', 'apply')
             self.events.status('userland', 0, len(names))
             for count, name in enumerate(names, 1):
@@ -1200,8 +1438,14 @@ class TabletInstaller(Environment):
                     self.put(root, f'{ESP_UPDATES}/{SHARED_MIGRATED_TAR}', migrated)
                     migrated.unlink(missing_ok=True)
         if table.has(SHARED_NAME):
-            with self.shared(table) as sroot:
-                self._write_update_tree(sroot, UPDATES, whole)
+            try:
+                with self.shared(table) as sroot:
+                    self._write_update_tree(sroot, UPDATES, whole)
+            except (OSError, RuntimeError, ValueError) as error:
+                # Full, damaged or in another format. Only macOS before 1.2.0 takes its programs from there; later ones have the ESP's.
+                if self.shared_needed:
+                    raise
+                note('shared-mirror', error=str(error)[-200:])
 
     # boot_a.
 
@@ -1217,7 +1461,7 @@ class TabletInstaller(Environment):
     def avb_reference_files(self, live):
         """Read-only partition images from which AVB boot version and rollback index can be recovered."""
         refs = [live]
-        for folder in (self.work / 'backup/android', self.work / 'backup/current', self.work / 'slot-b-triplet'):
+        for folder in (self.work / 'backup/android', self.work / 'saved-android', self.work / 'backup/current', self.work / 'slot-b-triplet'):
             for name in TRIPLET:
                 candidate = folder / f'{name}.img'
                 if candidate.is_file():
@@ -1227,6 +1471,15 @@ class TabletInstaller(Environment):
             if dev.exists():
                 refs.append(dev)
         return refs
+
+    def newer_android(self, live, whole, backup):
+        """Whether the kernel of the Android on this tablet is the one in LIVE, the boot_a there is, and not the one in BACKUP: Android wrote
+        a boot_a of its own since, or the vendor_boot_a beside it is another. An old kernel does not start a newer Android."""
+        if not whole or not self.android_boot(live):
+            return False
+        vendor = backup.with_name('vendor_boot_a.img')
+        return self.original_boot(live) or \
+            vendor.is_file() and digest(vendor) != digest(self.path('/dev/disk/by-partlabel/vendor_boot_a'))
 
     def write_boot(self, keep):
         """boot_a, last: the hooked image sealed with the boot version of the boot_a ABL accepts now, or a standalone
@@ -1245,13 +1498,21 @@ class TabletInstaller(Environment):
             return
         backup = self.work / 'backup/android/boot_a.img'
         if not backup.is_file():
+            backup = self.work / 'saved-android/boot_a.img'
             with self.esp() as root:
-                if (root / BACKUP / 'android/boot_a.img').is_file():
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(root / BACKUP / 'android/boot_a.img', backup)
+                for name in ('boot_a.img', 'vendor_boot_a.img'):
+                    if (root / BACKUP / 'android' / name).is_file():
+                        backup.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(root / BACKUP / 'android' / name, backup.with_name(name))
         kernel_source = None
         permissive = False
-        if backup.is_file():
+        if self.newer_android(live, whole, backup):
+            kernel_source = live
+            if keep and self.original_boot(live) and not (self.work / 'backup').exists():   # an update has made no backup yet
+                self.backup(self.read_esp())
+                with self.esp(write=True) as root:
+                    self.esp_backup(root)
+        elif backup.is_file():
             kernel_source = backup
         elif getattr(self, 'android_kernel_boot', None) and Path(self.android_kernel_boot).is_file():
             kernel_source = Path(self.android_kernel_boot)
@@ -1284,22 +1545,40 @@ class TabletInstaller(Environment):
                                                  self.work / 'boot-target.img', live if whole else None)
         else:
             need('android' not in LAYOUT_SYSTEMS.get(layout_name, ()),
+                 '上次写 boot_a 时中断了，EFI 分区里也没有原始备份：请用 fastboot 刷回官方包里的 boot.img，再重新安装 / '
                  'Writing boot_a was cut short, and the EFI volume holds no backup of the original one: write the '
-                 'stock boot image with fastboot and try again')
+                 'stock boot image with fastboot and try again', 'boot-cut-short')
             target = hook['seal_standalone_boot'](self.outputs['uefi'], self.work / 'boot-target.img',
                                                   avb_sources=refs, capacity=capacity)
         need(Path(target).stat().st_size == capacity,
-             f'Hooked boot_a image ({Path(target).stat().st_size} B) differs from boot_a ({capacity} B)')
+             f'新的启动镜像与 boot_a 分区大小不一致（boot_a 未改动）：请保存日志并反馈 / Hooked boot_a image ({Path(target).stat().st_size} B) differs '
+             f'from boot_a ({capacity} B) (boot_a was not changed): save the log and report it', 'boot-size')
         self.fb.flash('boot_a', target)
 
-    def finish(self):
+    def next_start(self, target):
+        """What the tablet starts after this: 'menu' once, or 'reset', which also ends a default chosen in the menu bar. A default of
+        Android starts HyperOS every time, and nothing there can change it. A flag that is not written is logged, and stops nothing."""
+        try:
+            self.channel.run('installer-device set-next-boot ' + target, timeout=60)
+        except Exception as error:
+            note('boot-flag', target=target, error=str(error)[-200:])
+
+    def finish(self, start):
         # Before the state goes: a stop in between resumes here. Whether or not this run wrote boot_a, its starts have been counted since
         # it was first written. Delete temporary pre-staged caches on ESP and legacy Shared immediately once finished.
         self.events.status('finish')
-        self.boot_unmarked = not boot_slot.request(self.channel, self.device(ESP_NAME))
+        self.next_start(start)
+        self.boot_note = boot_slot.request(self.channel, self.device(ESP_NAME))
         with self.esp(write=True) as root:
             shutil.rmtree(root / SAVED, ignore_errors=True)
-            shutil.rmtree(root / ESP_CACHE, ignore_errors=True)
+            # uefi/<sha256> stays: the next version's recipe names nearly the same modules (stage_system.py drops the others).
+            for path in list((root / ESP_CACHE).glob('*')):
+                if path.is_dir() and path.name != 'uefi':
+                    shutil.rmtree(path, ignore_errors=True)
+                elif not path.is_dir():
+                    path.unlink(missing_ok=True)
+            if (root / ESP_CACHE).is_dir() and not any((root / ESP_CACHE).iterdir()):
+                (root / ESP_CACHE).rmdir()
             (root / STATE).unlink(missing_ok=True)
         if self.table.has(SHARED_NAME):
             try:
@@ -1353,9 +1632,11 @@ class TabletInstaller(Environment):
         resumed = self.resumed = self.state is not None
         if keep and not resumed:
             need(self.installed_layout() is not None and esp.get('identity'),
-                 'macOS is not installed here; choose install')
+                 '没有找到可重装的 macOS（未写入任何数据）：请选择“安装” / macOS is not installed here; choose install (nothing was written)',
+                 'no-macos', layout=self.installed_layout())
             self.args.layout = self.args.layout or self.installed_layout()
-            need(self.args.layout == self.installed_layout(), 'Reinstalling macOS keeps the installed layout')
+            need(self.args.layout == self.installed_layout(), '重装 macOS 会保留现有分区：请返回重新选择 / Reinstalling macOS keeps the '
+                 'installed layout: go back and choose again', 'layout-changed')
         need(self.args.layout in LAYOUT_SYSTEMS, 'Choose a layout')
         need(self.region in account_recipe.REGIONS, 'Choose a region')
         if resumed:
@@ -1379,6 +1660,7 @@ class TabletInstaller(Environment):
                 new = plan(self.table, self.args.layout, self.args.sizes)
             cmd = commands(self.table, new)
             pool(new.part(MACOS_NAME))   # room for a system, before anything is written
+            self.assembly()['check_firmware'](self.channel)
             if keep:
                 self.keep_installed_files()
             self.sensor_pack()
@@ -1420,19 +1702,79 @@ class TabletInstaller(Environment):
         )
         self.table = new
         self.run_actions(actions, handlers)
-        self.finish()
+        self.finish('reset')
         print('Installation written; boot_a written last and read back.', flush=True)
 
+    def kernel_differs(self, table, rereads=0):
+        """The numbers of the partitions the kernel has at another place than TABLE, or, where the installer writes, under another name:
+        sgdisk reads the disk, while erase, format and flash go through the kernel's partitions. It keeps the old ones when the disk was in
+        use as the table was written; up to REREADS times it is asked to read the table again."""
+        disk = re.sub(r'[0-9]+$', '', self.fb.sysfs('super').name)
+
+        def differing():
+            kernel = {}
+            for place in self.path('/sys/class/block').glob(disk + '*'):
+                if re.fullmatch(disk + '[0-9]+', place.name):
+                    uevent = read_uevent(place)
+                    number, name = (re.search(f'^{key}=(.*)$', uevent, re.M) for key in ('PARTN', 'PARTNAME'))
+                    kernel[int(number[1])] = ([int((place / key).read_text()) * 512 for key in ('start', 'size')], name[1] if name else '')
+            wanted = {p.number: ([p.first * SECTOR, p.size], kernel_name(p.name)) for p in table.parts}
+
+            def same(n):
+                if n not in kernel or n not in wanted or kernel[n][0] != wanted[n][0]:
+                    return False
+                names = {kernel[n][1], wanted[n][1]}
+                return len(names) == 1 or names.isdisjoint(WRITTEN)
+            return [str(n) for n in sorted(kernel.keys() | wanted) if not same(n)]
+        left = differing()
+        for attempt in range(rereads):
+            if not left:
+                break
+            time.sleep(stock_firmware.PAUSE if attempt else 0)
+            try:
+                self.channel.run('blockdev --rereadpt ' + CFG['disk'])
+            except RuntimeError as error:
+                note('table-reread', partitions='+'.join(left), error=str(error)[-200:])
+            left = differing()
+        return left
+
+    def free_disk(self):
+        """Stop, with nothing written, while something holds the disk: the kernel refuses to read a table again (EBUSY) as long as one of
+        its partitions is mounted, mapped or open."""
+        left = stock_firmware.release(self.channel)
+        for attempt in range(stock_firmware.TRIES):
+            time.sleep(stock_firmware.PAUSE if attempt else 0)
+            try:
+                self.channel.run('blockdev --rereadpt ' + CFG['disk'])
+                return
+            except RuntimeError as error:
+                fault = str(error)
+                if 'busy' not in fault.lower():   # what the kernel then has is compared after the write
+                    break
+        need('busy' not in fault.lower(), DISK_HELD, 'disk-held', mappings='+'.join(left), error=fault[-200:])
+        note('table-reread', error=fault[-200:])
+
     def write_table(self, original, new, cmd):
-        """Write the planned GPT over the one read at planning, and require the kernel to read back the plan."""
-        need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
+        """Write the planned GPT over the one read at planning, and require the disk and the kernel's partitions to be the plan."""
+        validate(new)
+        self.free_disk()
+        need(parse(self.channel.run('installer-device inspect')) == original, GPT_CHANGED, 'table-changed')
+        self.channel.run(f'sgdisk --backup={TABLE_BEFORE} ' + CFG['disk'])
         self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.channel.run(shlex.join(cmd))
         checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
-        need('No problems found' in checked, 'GPT verification failed; keep backup and stop')
+        need('No problems found' in checked, GPT_WRITTEN_WRONG, 'table-written', sgdisk=checked[-200:])
         actual = parse(self.channel.run('installer-device inspect'))
-        validate(actual)
-        need((actual.sectors, actual.guid, actual.parts) == (new.sectors, new.guid, new.parts), 'Written GPT differs from plan')
+        need((actual.sectors, actual.guid, actual.parts) == (new.sectors, new.guid, new.parts), GPT_WRITTEN_WRONG, 'table-written',
+             parts=len(actual.parts), planned=len(new.parts))
+        if left := self.kernel_differs(new, stock_firmware.TRIES):
+            try:
+                self.channel.run(f'sgdisk --load-backup={TABLE_BEFORE} ' + CFG['disk'])
+                back = parse(self.channel.run('installer-device inspect')) == original
+            except (RuntimeError, ValueError) as error:
+                note('table-put-back', error=str(error)[-200:])
+                back = False
+            need(False, DISK_HELD if back else GPT_WRITTEN_WRONG, 'kernel-table', partitions='+'.join(left), put_back=back)
         self.table = actual
         if self.state.get('table'):
             self.state['table']['last'] = actual.last
@@ -1561,10 +1903,12 @@ class TabletInstaller(Environment):
             if not system.set_aside([assembly['BESIDE'], assembly['SCRATCH']]):
                 free = sorted((blocks * PAGE for _, blocks in system.free_runs()), reverse=True) + [0, 0]
                 total, first, second = (f'{size * 10 // GIB / 10} GiB' for size in (sum(free), *free[:2]))
-                raise ValueError(
-                    f'This version changes macOS{" " + change["from"] if change["from"] else ""} to {change["to"]}, which takes two '
+                raise Refusal(
+                    f'这个版本要更换 macOS，需要两块各 {change["gib"]} GiB 的连续空间；现在共剩 {total}，最大的两块是 {first} 和 {second}。请在 macOS 里'
+                    f'删掉一些文件再更新，未写入任何数据 / This version changes macOS{" " + change["from"] if change["from"] else ""} to {change["to"]}, which takes two '
                     f'unbroken pieces of {change["gib"]} GiB of free space. This disk has {total} free, the largest pieces '
-                    f'{first} and {second}: free some space in macOS. Nothing was written')
+                    f'{first} and {second}: free some space in macOS. Nothing was written', 'macos-space', needs=change['gib'],
+                    free=sum(free) // GIB)
         return change
 
     def update(self):
@@ -1575,22 +1919,24 @@ class TabletInstaller(Environment):
         change = self.new_macos()
         self.assembly()['preflight']()
         self.args.layout = self.installed_layout()
-        need(self.args.layout is not None, 'macOS is not installed here')
+        need(self.args.layout is not None, '没有找到已安装的 macOS（未写入任何数据）：请选择“安装” / macOS is not installed here '
+             '(nothing was written): choose install', 'no-macos')
         self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep=True)
         with self.esp() as root:
             folder = menu_config.macos_folder(menu_config.adopt((root / MENU).read_text()))
             data = self.installed_identity(root, folder)
             has_pack = (root / sensors.PACK).is_file()
             old_ver_str = (fields(root / (folder or '-') / 'VERSION') or {}).get('version', '')
-        need(data is not None, 'The EFI volume holds no readable identity of this tablet; nothing was written. Choose install')
+        need(data is not None, NO_IDENTITY, 'identity')
         self.adopt_identity(data, False)
         if not has_pack:
             self.sensor_pack()
+        self.assembly()['check_firmware'](self.channel)
         had_nvram = self.table.has(NVRAM_NAME)
         new, merge_info = self._prepare_shared_transition()
-        if merge_info is not None:
-            parsed_old = parse_version(old_ver_str)
-            self._legacy_esp_shared_bridge = parsed_old is None or parsed_old < (1, 2, 0, 0, 0)
+        parsed_old = parse_version(old_ver_str)
+        self.shared_needed = parsed_old is None or parsed_old < (1, 2, 0, 0, 0)
+        self._legacy_esp_shared_bridge = merge_info is not None and self.shared_needed
         # A tablet from before the boot guard gets its partition, behind the last one; optional shared_data merge runs here too.
         if cmd := commands(self.table, new):
             self.write_table(self.table, new, cmd)
@@ -1632,7 +1978,7 @@ class TabletInstaller(Environment):
             self.put_files(root, {**self.device_files(), **files})
             self.drop_payloads(root)
         self.write_boot(True)
-        self.finish()
+        self.finish('menu')   # the first start is macOS, and the default the user chose stays
         shutil.rmtree(self.path(UPDATE_DOWNLOADS), ignore_errors=True)
         print(f'Updated to {self.assembled["version"]}.', flush=True)
 
@@ -1646,6 +1992,8 @@ class TabletInstaller(Environment):
         backup, record = self.load_backup()
         original = self.original_table(backup, record)
         images = self.restore_images(backup, record)
+        if commands(self.table, original):
+            self.free_disk()   # before the boot images too, not only before the table
         self.events.step('boot')
         if images:
             names = ('init_boot_a', 'vendor_boot_a', 'boot_a')
@@ -1662,6 +2010,7 @@ class TabletInstaller(Environment):
         for index, name in enumerate(erase, int(bool(change))):
             self.events.status('erase', index, count, 'actions')
             self.fb.erase(name)
+        self.next_start('reset')
         if self.android == 'b':
             print('Original GPT restored. Android is in slot B: with the tablet in fastboot, run '
                   'fastboot --set-active=b && fastboot reboot', flush=True)

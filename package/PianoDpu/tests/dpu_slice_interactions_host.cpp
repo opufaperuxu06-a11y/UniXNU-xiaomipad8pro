@@ -685,6 +685,8 @@ struct DailyFlipIo {
     *cookie = r.surface;
     return true;
   }
+  void surfaceLease(void *, void *lease) { CHECK(!lease); }   // ordinary flips only: nothing to hand back
+  uint64_t refusedStores = 0;
   void surfaceRelease(void *) {}
   uint32_t surfaceCacheMode(void *) { return flip::kSurfaceWriteCombined; }
   flip::CleanPages surfaceAttributes(const uint64_t *, unsigned count) { return {count, 0, 0}; }

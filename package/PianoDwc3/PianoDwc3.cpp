@@ -2162,7 +2162,7 @@ void followPort(bool writable)
   const bool current = portWord(&word);
   // The bus is read (DCTL, DSTS) only when a detach could end the session now.
   const bool mayEnd = current && gFollow.counted && UsbcPresence::detaches(word) != gFollow.seen && UsbcPresence::empty(word);
-  const bool live = mayEnd && writable && gGadget.sessionLive();
+  const bool live = mayEnd && writable && gGadget.hostDrives();
   const uint32_t deferredBefore = gFollow.deferred;
   bool budgets = false;
   const FollowDo d = gFollow.step(current, word, live, writable, &budgets);
@@ -2314,20 +2314,24 @@ bool takeover(bool coldStart, bool prepared = false, bool restored = false)
 }
 
 void coreInterrupt();
+struct CoreWords { uint32_t gctl, dctl, dsts, dcfg, events; };
+bool coreWords(CoreWords *w);
 
 void usbStatus()
 {
   using namespace dwc3;
   const GadgetStats &s = gGadget.stats;
-  const uint32_t gctl = glueClocked() && gDwc.va ? gHal.rd(GCTL) : 0;   // first: the role rule
-  if (glueClocked() && gDwc.va && roleOf(gctl) == ROLE_DEVICE)
+  CoreWords w{};
+  const bool read = coreWords(&w);
+  const uint32_t gctl = w.gctl;
+  if (read && roleOf(gctl) == ROLE_DEVICE)
     cprintf("piano-usb=%u stage %d; core %08x DCTL %08x DSTS %08x (link %u) DCFG %08x GEVNTCOUNT %08x\n", gArgs.level, piano_dwc3_stage,
-            gSnpsId, gHal.rd(DCTL), gHal.rd(DSTS), dstsLinkState(gHal.rd(DSTS)), gHal.rd(DCFG), gHal.rd(GEVNTCOUNT));
-  else if (glueClocked() && gDwc.va)
+            gSnpsId, w.dctl, w.dsts, dstsLinkState(w.dsts), w.dcfg, w.events);
+  else if (read)
     cprintf("piano-usb=%u stage %d; core %08x GCTL %08x: the %s role, the device registers are not read\n", gArgs.level, piano_dwc3_stage,
             gSnpsId, gctl, cold::roleName(roleOf(gctl)));
   else
-    cprintf("piano-usb=%u stage %d; the glue is NOT clocked: the core is not read\n", gArgs.level, piano_dwc3_stage);
+    cprintf("piano-usb=%u stage %d; the glue is NOT clocked or a system sleep has it: the core is not read\n", gArgs.level, piano_dwc3_stage);
   const cold::RoleSwitch &rs = gColdLast.role;
   if (gColdRan)
     cprintf("role: the last cold start's c2 found role %u (%s), xHCI %d, soft switch %s, block reset %s; role rule: %u accesses refused "
@@ -2343,8 +2347,9 @@ void usbStatus()
           "off");
   cprintf("speed %u address %u configuration %u; events %u (device %u): resets %u connects %u disconnects %u erratic %u overflows %u\n",
           s.speed, s.address, s.configuration, s.events, s.deviceEvents, s.resets, s.connects, s.disconnects, s.erratic, s.overflows);
-  cprintf("suspended-link reconnects %u failed %u recovered %u; setups %u stalls %u EP0 timeouts %u resyncs %u NTB IN timeouts %u; command errors %u timeouts %u (last %08x) skipped %u start errors %u stale %u; "
-          "notes dropped %llu\n", s.suspReconnects, s.suspReconnectFailed, s.suspRecovered, s.setups, s.stalls, s.ep0Timeouts, s.ep0Resyncs, s.netInTimeouts, s.cmdErrors, s.cmdTimeouts, s.lastCmdFailure, s.cmdSkipped,
+  cprintf("suspended-link reconnects %u failed %u recovered %u; setups %u stalls %u EP0 timeouts %u resyncs %u NTB IN timeouts %u (link pulses %u, reconnects %u, recovered %u); command errors %u timeouts %u (last %08x) skipped %u start errors %u stale %u; "
+          "notes dropped %llu\n", s.suspReconnects, s.suspReconnectFailed, s.suspRecovered, s.setups, s.stalls, s.ep0Timeouts, s.ep0Resyncs, s.netInTimeouts, s.netInLinkPulses,
+          s.netInReconnects, s.netInRecovered, s.cmdErrors, s.cmdTimeouts, s.lastCmdFailure, s.cmdSkipped,
           s.startErrors, s.stale, gNotes.dropped);
   {
     uint32_t word = 0;
@@ -2546,6 +2551,26 @@ bool sleepRestore()
     gHal.note("wake %u: piano-usb-wedge-sim=%u: the gadget is marked wedged in 5 s (the controller recovery's test hook)", n, gArgs.wedgeSim);
   }
   return ready;
+}
+
+// The core's words for another thread (the monitor's `usb`). sleepStep() leaves the awake state under gSleepLock before it stops a clock,
+// so the clocks seen on here stay on until the lock is given back. False: asleep or unclocked, nothing read.
+bool coreWords(CoreWords *w)
+{
+  using namespace dwc3;
+  IOLockLock(gSleepLock);
+  const bool usable = gDwc.va && gSleep.coreUsable() && glueClocked();
+  if (usable) {
+    w->gctl = gHal.rd(GCTL);   // first: the role rule
+    if (roleOf(w->gctl) == ROLE_DEVICE) {
+      w->dctl = gHal.rd(DCTL);
+      w->dsts = gHal.rd(DSTS);
+      w->dcfg = gHal.rd(DCFG);
+      w->events = gHal.rd(GEVNTCOUNT);
+    }
+  }
+  IOLockUnlock(gSleepLock);
+  return usable;
 }
 
 // The USB thread's side of a system sleep, at the top of each pass: carries out an off or an on asked by setPowerState (UsbSleep.h)
@@ -2878,7 +2903,8 @@ void usbThread(void *prepared, wait_result_t)
     }
     const bool logAgain = !gGadget.wedged() && logPump();
     gGadget.pump();
-    gGadget.tick(clocked && controllerAwake(), [] { return quiesceDeviceIrq(0) && controllerAwake() && glueClocked(); });
+    gGadget.tick(clocked && controllerAwake(), [] { return quiesceDeviceIrq(0) && controllerAwake() && glueClocked(); },
+                 [] { return !controllerAwake() || !glueClocked(); });
     if (gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
       gWedgeSimAtMs = 0;
       gGadget.markWedged("simulated: piano-usb-wedge-sim, as a timed-out endpoint command", gArgs.wedgeSim);

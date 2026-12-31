@@ -5,6 +5,39 @@
 Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `MAJOR.MINOR.PATCH`. Each entry says where it was checked: **verified on the tablet** (unit and date), **host / out-of-process only**, or
 **pending tablet verification**. Full notes in `docs/release-notes/`.
 
+## [v1.3.3] — 2026-12-31
+
+Fix release, recommended for every user (details: [docs/release-notes/v1.3.3.en.md](docs/release-notes/v1.3.3.en.md)):
+
+- **macOS stays reachable with HyperOS as the default (`W-425`)**: the start menu shows for 3 seconds with HyperOS preselected; the first start after an installation or update is always macOS. **Verified on a tablet** (16 GB, 12-31).
+- **HyperOS, Restart and Shut Down in the start menu no longer end in Fastboot (`W-431`)**. **Verified on a tablet** (16 GB, 12-31).
+- **The installer no longer stops a healthy tablet (`W-421`)**, and checks the kernel's partitions before it writes. **Host only** (data of 13 official HyperOS versions); the update path is **verified on a tablet** (16 GB, 12-31).
+- **Text in WPS Office's web pages (`W-422`)**: whole-number vertex data is converted as the shader declares it. **Verified on a tablet** (16 GB, 12-31).
+- **Feedback is collected at background priority and no longer counts its own load (`W-423`)**.
+- GPU driver DirectMetal `v1.3.2 → v1.3.3`.
+
+## [v1.3.2] — 2026-12-31
+
+Fix release, recommended for every user (details: [docs/release-notes/v1.3.2.en.md](docs/release-notes/v1.3.2.en.md)):
+
+- **Stock HyperOS 4 tablets can install a dual boot (`W-419`, #26)**: the installer no longer takes a healthy system for an unmerged update. **Host only** (official 4.0.5 and 4.0.6 data).
+- **NetEase Cloud Music's icons and windows (`W-408`, #25)**: 8-sample drawing and OpenGL shaders that discard. **Verified on a tablet** (16 GB, 12-30).
+- **Photo analysis no longer fails again and again (`W-418`)**: a compute job's data may start at any byte. **Verified on a tablet** (16 GB, 12-30).
+- **Stalls after long use (`W-407`, `W-411`, #24)**: a readback no longer holds up other windows; GPU memory and pictures go back after use. **Long use on a tablet still to be verified.**
+- **Updates do not download the 175 boot modules again (`W-414`)**, **verified on a tablet**; the USB network reconnects completely after the computer stopped reading (`W-409`), **host only**.
+- **Changing only the GPU driver checks first whether the next start accepts it (`W-420`)**, and refuses if not.
+- GPU driver DirectMetal `v1.3.0 → v1.3.2`.
+
+## [v1.3.1] — 2026-12-30
+
+Fix release, recommended for every `v1.3.0` user (details: [docs/release-notes/v1.3.1.en.md](docs/release-notes/v1.3.1.en.md)):
+
+- **Very slow after hours of use, no input long after a wake (`W-412`)**: large GPU buffers of the desktop no longer make the kernel scan all memory for `2 MiB` contiguous runs (about 0.24 s each, 5.8 s in one allocation); only small buffers aligned to `64 KiB` take contiguous memory.
+- **The still default wallpaper is also the Lock Screen and idle picture (`W-411`)**; a moving wallpaper the user chose stays and always decodes in hardware.
+- **Signing in to an Apple Account no longer refuses the Mac's right password (`W-416`)**: the key store driver now answers macOS's password check.
+- **Lowest active GPU clock `222 → 342 MHz` (`W-409`, #27)**, idle still `160 MHz`; the USB network link is re-announced when the computer stops reading (mitigation).
+- **`piano-sleepd` no longer crashes when the display goes on or off; the installer explains an unmerged HyperOS update correctly (`W-410`, #26).**
+
 ## [v1.3.0] — 2026-12-30
 
 Major handheld touch UX, instant wake responsiveness, 120 Hz window transition smoothness, and power efficiency release (details: [docs/release-notes/v1.3.0.en.md](docs/release-notes/v1.3.0.en.md)):

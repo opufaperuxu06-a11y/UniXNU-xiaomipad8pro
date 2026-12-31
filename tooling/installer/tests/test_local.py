@@ -122,11 +122,24 @@ class Partitions(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Missing fastboot variable serialno'):
             self.fastboot.variable('serialno')
 
+    def test_a_partition_is_found_beside_one_whose_name_is_no_utf8(self):
+        self.assertEqual([local.kernel_name(n) for n in ('esp', '资料', '数据é盘', 'a一b', '\x7f\x9f\xa0')], ['esp', 'D!', 'pn\xe9\xd8', 'a', '!!\xa0'])
+        other = self.root / 'sys/class/block/sda1'   # the first that is read
+        other.mkdir(parents=True, exist_ok=True)
+        (other / 'uevent').write_bytes(b'DEVNAME=sda1\nPARTN=1\nPARTNAME=' + local.kernel_name('数据é盘').encode('latin-1') + b'\n')
+        self.assertEqual(self.fastboot.active_slot(), 'a')
+
     def test_a_table_that_names_no_slot_or_both_is_refused(self):
         for slots in ({12: '0' * 16, 48: '0' * 16}, {12: SLOTS[12], 48: SLOTS[12]}):
             self.shell.slots = slots
-            with self.assertRaisesRegex(RuntimeError, 'Active boot slots'):
+            with self.assertRaisesRegex(ValueError, 'Active boot slots.*start HyperOS normally once') as stopped:
                 self.fastboot.active_slot()
+            self.assertNotIn('--set-active', str(stopped.exception))   # Android may be whole in the other slot only
+        # The bootloader told the kernel which slot it started: no reason to stop.
+        cmdline = self.root / 'run/piano/abl-cmdline'
+        cmdline.parent.mkdir(parents=True, exist_ok=True)
+        cmdline.write_text('rdinit=/init androidboot.slot_suffix=_a\n')
+        self.assertEqual(self.fastboot.active_slot(), 'a')
 
     def test_a_flashed_partition_holds_the_image(self):
         image = self.root / 'image'

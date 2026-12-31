@@ -73,7 +73,7 @@ enum {
     S_ETA_TOTAL_STAGE, S_ETA_TOTAL_ONLY, S_ETA_ESTIMATING_STAGE, S_STEP_EST_MIN, S_STEP_EST_LESS, S_STEP_ELAPSED, S_STEP_LEFT, S_STEP_DONE_TOOK,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
-    S_REBOOT_CHARGE_ANDROID, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
+    S_REBOOT_CHARGE_ANDROID, S_REBOOT_HYPEROS, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_INACTIVE, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
     S_ERR_HELP_LOG, S_ERR_HELP, S_VIEW_LOG, S_HIDE_LOG, S_FEEDBACK, S_FEEDBACK_HELP,
     S_FEEDBACK_SENDING, S_FEEDBACK_SENT, S_FEEDBACK_FAILED, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
 };
@@ -205,6 +205,7 @@ static const char *const STR[S_COUNT][2] = {
     [S_REBOOT] = { "重启进入 macOS", "Restart into macOS" },
     [S_REBOOT_ANDROID] = { "重启进入 Android", "Restart into Android" },
     [S_REBOOT_CHARGE_ANDROID] = { "重启到 Android 充电", "Restart to Android to charge" },
+    [S_REBOOT_HYPEROS] = { "重启到澎湃 OS", "Reboot to Android" },
     [S_REBOOT_MENU] = { "重启", "Restart" },
     [S_REBOOT_IN] = { "%d 秒后自动重启", "Restarting in %d s" },
     [S_CHECK_UPDATE] = { "检查新版本", "Check for update" },
@@ -215,6 +216,10 @@ static const char *const STR[S_COUNT][2] = {
                      "fastboot --set-active=a\nfastboot reboot",
                      "Slot A could not be marked as started successfully. The tablet starts as usual; if it later stops "
                      "in fastboot, run on a computer:\nfastboot --set-active=a\nfastboot reboot" },
+    [S_INACTIVE] = { "安装内容已全部写入，但没能把 A 槽设为启动槽。重启后平板停在 fastboot，在电脑上运行：\n"
+                     "fastboot --set-active=a\nfastboot reboot",
+                     "Everything is written, but slot A could not be made the slot that starts. The tablet restarts into "
+                     "fastboot; run on a computer:\nfastboot --set-active=a\nfastboot reboot" },
     [S_SLOT_B] = { "Android 在 B 槽，要由引导程序切换。重启后平板停在 fastboot，在电脑上运行：\n"
                    "fastboot --set-active=b\nfastboot reboot",
                    "Android is in slot B, which only the bootloader can switch to. The tablet restarts into fastboot; "
@@ -257,6 +262,7 @@ static const struct name DATA_NAMES[] = {
     { "windows_data", "Windows 预留分区", "The Windows reservation" },
     { "linux_data", "Ubuntu 的全部数据", "All Ubuntu data" },
     { "shared_data", "共享卷里的文件", "The files on Shared" },
+    { "other_partitions", "其他工具创建的分区", "Partitions another tool made" },
     { "all", "这台平板上的全部数据", "Everything on this tablet" },
     { NULL, NULL, NULL },
 };
@@ -2210,13 +2216,13 @@ static void build_done(const cJSON *m)
     const char *note = jstr(m, "note");
     if (!note && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "unmarked")))
         note = "unmarked";
-    int slot_b = note && !strcmp(note, "slot-b");
+    int slot_b = note && !strcmp(note, "slot-b"), inactive = note && !strcmp(note, "inactive");
     if (note) {
-        lv_obj_t *l = text(col, T(slot_b ? S_SLOT_B : S_UNMARKED), F44, C_AMBER, 2400);
+        lv_obj_t *l = text(col, T(slot_b ? S_SLOT_B : inactive ? S_INACTIVE : S_UNMARKED), F44, C_AMBER, 2400);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     }
     box(col, 0, 0, 1, 60, -1, -1, 0, 0);
-    button(col, 720, 150, T(slot_b || installer ? S_REBOOT_MENU : restored ? S_REBOOT_ANDROID : S_REBOOT), 1, on_reboot, NULL);
+    button(col, 720, 150, T(slot_b || inactive || installer ? S_REBOOT_MENU : restored ? S_REBOOT_ANDROID : S_REBOOT), 1, on_reboot, NULL);
 }
 
 /* ---- error ---- */
@@ -2277,7 +2283,7 @@ static void build_error(const cJSON *m)
     if (has_tail)
         button(row, 420, 150, T(show_tail ? S_HIDE_LOG : S_VIEW_LOG), 0, on_toggle_err_log, NULL);
     if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_reboot_android")))
-        amber_button(row, 640, 150, T(S_REBOOT_CHARGE_ANDROID), on_action, "reboot_android");
+        amber_button(row, 640, 150, T(S_REBOOT_HYPEROS), on_action, "reboot_android");
     button(row, 380, 150, T(S_POWEROFF), 0, on_action, "poweroff");
 }
 

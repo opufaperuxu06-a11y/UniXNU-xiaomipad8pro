@@ -24,7 +24,7 @@ import feedback
 from network import Network, parse_version
 from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, plan, shares
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, log_line, note, plan, shares, unrecognised
 
 sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
 import account_seed  # noqa: E402
@@ -38,6 +38,7 @@ HOST = '/run/installer-host'
 HOST_CACHE = '/run/piano/cache'
 HOST_CACHE_DONE = '/run/piano/host-cache-done'
 REBOOT_SECONDS = 10
+MAX_ERROR_DETAIL = 420
 SERIAL_RE = re.compile(r'(?i)(serial(?:no)?[=:\s]+)[0-9a-f]{8,}\b')
 
 
@@ -48,6 +49,15 @@ def redact_log_tail(text, max_lines=20, max_chars=1600):
     if len(tail) > max_chars:
         tail = '…' + tail[-(max_chars - 1):]
     return tail
+
+
+def stopped_by(step, error):
+    """The line of the log that names the check which stopped a step and what it saw: a Refusal says both, of another error it is the
+    innermost function of the installer."""
+    if getattr(error, 'check', None):
+        return log_line('stop', error.check, dict(step=step, **error.seen))
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__) if '/tooling/' in frame.filename]
+    return log_line('stop', frames[-1].name if frames else '-', dict(step=step, error=type(error).__name__))
 
 
 class Log(io.TextIOBase):
@@ -184,6 +194,8 @@ class Server(tablet.Events, Network):
                     self.probe = None
                 self.probe = self.make('install', **self.options)
                 self.probe.connect()
+                if getattr(self.probe, 'slots_line', '') and self.probe.slots_line not in self.log.text():
+                    self.report(self.probe.slots_line)
                 self.esp = self.probe.read_esp()
                 self.esp_ready = bool(self.esp)
                 self.stopped = self.esp.get('state') or {}
@@ -192,6 +204,8 @@ class Server(tablet.Events, Network):
                     return
                 self.send(self.welcome())
             except Exception as error:
+                if getattr(self.probe, 'slots_line', '') and self.probe.slots_line not in self.log.text():
+                    self.report(self.probe.slots_line)
                 self.fail('check', error)
 
     def _resume_auto_update(self):
@@ -212,9 +226,8 @@ class Server(tablet.Events, Network):
                 try:
                     parse_sums = self.probe.assembly()['parse_sha256sums']
                     built_sha = parse_sums(sums_file.read_text()).get('prebuilt-manifest.json')
-                    if built_sha and built_sha != manifest_sha:
-                        self.report('Auto-update skipped: prebuilt-manifest.json SHA-256 differs from staged intent')
-                        return False
+                    if built_sha and built_sha != manifest_sha:   # another build of the version that was asked for
+                        self.report(log_line('note', 'auto-update-other-build', {}))
                 except Exception as error:
                     self.report(f'Auto-update manifest check skipped: {error}')
         saved_wifi = auto.get('wifi')
@@ -304,9 +317,17 @@ class Server(tablet.Events, Network):
         else:
             has_android = probe.has_usable_android_boot(self.esp)
             allowed = LAYOUTS if has_android else tuple(n for n in LAYOUTS if 'android' not in LAYOUT_SYSTEMS[n])
-            options = [dict(id=name, parts=[[system, gib, LEAST_GIB[system]] for system, gib in
-                                            shares(self.planned(name, self.sizes_with(name)), name).items()])
-                       for name in allowed]
+            options, refused = [], None
+            for name in allowed:   # one that does not fit this disk is not offered; the others are
+                try:
+                    given = shares(self.planned(name, self.sizes_with(name)), name)
+                except ValueError as error:
+                    refused = error
+                    note('layout-left-out', layout=name, error=str(error)[-200:])
+                    continue
+                options.append(dict(id=name, parts=[[system, gib, LEAST_GIB[system]] for system, gib in given.items()]))
+            if not options:
+                raise refused
         names = [option['id'] for option in options]
         selected = next(name for name in (self.layout, self.stopped.get('layout'), names[0]) if name in names)
         return dict(screen='layouts', disk_gb=probe.table.sectors * 4096 // GIB, options=options, selected=selected,
@@ -342,6 +363,8 @@ class Server(tablet.Events, Network):
         keep, erase = [], []
         if self.mode == 'install':
             erase = ['android_data'] + [f'{s}_data' for s in ('windows', 'linux', 'macos') if s in had] + (['shared_data'] if has_shared else [])
+            if unrecognised(probe.table):
+                erase.append('other_partitions')
             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
             table = self.planned(layout, self.sizes)
         elif self.mode == 'reinstall-macos':
@@ -491,7 +514,7 @@ class Server(tablet.Events, Network):
         if self.mode == 'restore-android' and self.installer.android == 'b':
             note = 'slot-b'
         else:
-            note = 'unmarked' if self.installer.boot_unmarked else None
+            note = self.installer.boot_note
         # The interface sends reboot when its countdown ends or the button is pressed; no countdown over a note to read.
         reboot_delay = 0 if note else (3 if self.mode == 'update-installer' else REBOOT_SECONDS)
         self.send(dict(screen='done', mode=self.mode, reboot_in=reboot_delay,
@@ -504,26 +527,18 @@ class Server(tablet.Events, Network):
         return active[-1] if active else self.progress.steps[0]
 
     def can_reboot_android(self):
-        if self.probe is None or getattr(self.probe, 'android', 'a') in ('b', 'updating'):
-            return False
-        try:
-            layout = self.present_layout() if hasattr(self, 'esp') else self.probe.installed_layout()
-            if layout is None:
-                checker = getattr(self.probe, 'has_usable_android_boot', None)
-                return bool(checker(getattr(self, 'esp', None)) if checker else True)
-        except Exception:
-            return False
-        return isinstance(layout, str) and 'android' in LAYOUT_SYSTEMS.get(layout, ())
+        return self.probe is not None and self.probe.can_reboot_android()
 
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
+        self.report(stopped_by(step, error))
         try:
             self.flush_log()
         except Exception as cleanup:
             self.report(f'Could not restore read-only access: {cleanup}')
             error = cleanup
         self.problem_detail = str(error) or type(error).__name__
-        detail = ' '.join(self.problem_detail.split())[:300] or type(error).__name__
+        detail = ' '.join(self.problem_detail.split())[:MAX_ERROR_DETAIL] or type(error).__name__
         tail = redact_log_tail(self.log.text())
         self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None,
                        can_reboot_android=bool(self.can_reboot_android()), log_tail=tail or None,
@@ -681,8 +696,8 @@ class Server(tablet.Events, Network):
         elif kind in ('reboot', 'poweroff') and not self.stopping:
             # The countdown and the button may both send it: the first one counts.
             self.stopping = True
-            in_b = kind == 'reboot' and self.current() and self.current().get('note') == 'slot-b'
-            self.reboot_command('reboot-bootloader' if in_b else kind)
+            set_active = kind == 'reboot' and self.current() and self.current().get('note') in ('slot-b', 'inactive')
+            self.reboot_command('reboot-bootloader' if set_active else kind)
 
     def back(self):
         """From an error, the screen before it; elsewhere, the screen before this one."""

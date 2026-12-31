@@ -4,22 +4,31 @@
 // In-session Aqua static wallpaper synchronizer (unit piano-still-wallpaper, task com.unixnu.piano-wallpaper-sync).
 // On macOS 27.3, pre-login seeding of Store/Index.plist alone is insufficient if WallpaperAgent has not registered
 // active NSScreen display UUIDs, if StoreIndexMigrationVersion < 10 in cfprefsd triggers first-run Sonoma migration,
-// or if Idle / SystemDefault / Displays entries fall back to Golden Gate Aerial video (4207734D-74FE-4F92-B5E1-6EC8DEE24A15.mov)
-// on screen-off -> wake or cover close -> open.
+// or if SystemDefault / Displays entries or a picture's missing idle part fall back to Golden Gate Aerial video
+// (4207734D-74FE-4F92-B5E1-6EC8DEE24A15.mov) on screen-off -> wake or cover close -> open.
+//
+// The store as macOS reads it (WallpaperStoreIndex_v2 in WallpaperAgent, 27.2.1): AllSpacesAndDisplays, SystemDefault, Displays and
+// Spaces (each a Default and Displays), nothing else at the top: an "Idle" there is dropped whenever the agent writes the store
+// (pad1, 2026-12-30). The lock and idle picture is inside a scope: Type linked is one picture for both, individual has a Desktop and
+// an Idle, and AllSpacesAndDisplays can be Type desktop, a desktop picture whose idle part is the default: the Aerial.
 //
 // Policy:
 //  1. On first v1.1.0 Aqua login (before .piano-static-v110 exists), unless the user already selected a custom non-default
 //     wallpaper, register DefaultAerial.jpg on all active screens via NSWorkspace, set StoreIndexMigrationVersion=10 and
-//     SonomaFirstRunMigrationPerformed=YES, pin AllSpacesAndDisplays + Idle + SystemDefault + Displays + Spaces in Index.plist
+//     SonomaFirstRunMigrationPerformed=YES, pin AllSpacesAndDisplays + SystemDefault + Displays + Spaces in Index.plist
 //     to the linked static image choice, unlink pre-cached aerials/videos/*.mov, restart the current user's WallpaperAgent and
 //     WallpaperAerialsExtension by exact PID (proc_listpids + proc_pidpath, never killall/pkill), and write .piano-static-v110.
-//  2. Preserve explicit choices before migration and repair, including per-display, Space and idle overrides.
-//     When our stock picture is active, repair missing scopes and macOS default placeholders.
-//  3. On 27.3 the extension can play its built-in Golden Gate.mov beside a still picture on wake. For a confirmed still,
-//     ignore the provider, end this user's running extension and refuse new hardware decoders. Enable both for an Aerial,
-//     an unknown choice, the System Settings picker or the --aerials on override. --aerials off resumes automatic mode.
-//  4. com.apple.screensaver idleTime is 0 (never) unless the user has set one.
-//  5. Host tests pass PIANO_WALLPAPER_SYNC_TEST_HOME so no host NSWorkspace, CFPreferences, or host processes are touched.
+//  2. The still stock picture is the default, not a restriction: an account that never chose a wallpaper has it on the desktop, the
+//     lock and the idle screen, from its first login on. macOS's own placeholder (Provider "default", the Aerial) is not a choice.
+//     Whatever System Settings wrote, per display, Space or idle screen, is a choice and stays.
+//  3. The wallpaper chosen for the desktop, still or Aerial, is on the lock and idle screen too: where no idle picture was chosen,
+//     the scope becomes linked. An idle picture the user chose stays.
+//     --session does 2 and 3 at login, when the store changes and when the screen sleeps, but not under System Settings' open picker.
+//     What macOS undoes at once is not repeated at once: that would be an endless restart of its agent.
+//  4. An Aerial is never refused. Version 1.3.0 set this user's election of the extension to ignore beside a still picture; the first
+//     login after it gives the extension back.
+//  5. com.apple.screensaver idleTime is 0 (never) unless the user has set one.
+//  6. Host tests pass PIANO_WALLPAPER_SYNC_TEST_HOME so no host NSWorkspace, CFPreferences, or host processes are touched.
 
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -33,7 +42,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -100,6 +108,14 @@ static NSURL *resolveStockWallpaperURL(NSString *testStock) {
   return nil;
 }
 
+static NSDictionary *choiceConfiguration(NSDictionary *choice) {
+  id cfg = choice[@"Configuration"];
+  if ([cfg isKindOfClass:[NSData class]] && [(NSData *)cfg length] > 0) {
+    cfg = [NSPropertyListSerialization propertyListWithData:cfg options:0 format:NULL error:NULL];
+  }
+  return [cfg isKindOfClass:[NSDictionary class]] ? cfg : nil;
+}
+
 static NSString *extractChoiceURLString(NSDictionary *choice) {
   id files = choice[@"Files"];
   if ([files isKindOfClass:[NSArray class]] && [(NSArray *)files count] > 0) {
@@ -111,14 +127,7 @@ static NSString *extractChoiceURLString(NSDictionary *choice) {
       }
     }
   }
-  id cfg = choice[@"Configuration"];
-  NSDictionary *cfgDict = nil;
-  if ([cfg isKindOfClass:[NSDictionary class]]) {
-    cfgDict = cfg;
-  } else if ([cfg isKindOfClass:[NSData class]] && [(NSData *)cfg length] > 0) {
-    id parsed = [NSPropertyListSerialization propertyListWithData:cfg options:0 format:NULL error:NULL];
-    if ([parsed isKindOfClass:[NSDictionary class]]) cfgDict = parsed;
-  }
+  NSDictionary *cfgDict = choiceConfiguration(choice);
   if (cfgDict) {
     id urlObj = cfgDict[@"url"];
     if ([urlObj isKindOfClass:[NSDictionary class]] && [urlObj[@"relative"] isKindOfClass:[NSString class]]) {
@@ -143,11 +152,10 @@ static PianoChoiceKind classifyChoice(NSDictionary *choice, NSString *stockURLSt
   }
   if ([provider isEqualToString:@"com.apple.wallpaper.choice.image"]) {
     NSString *url = extractChoiceURLString(choice) ?: @"";
-    if (stockURLString.length && [url isEqualToString:stockURLString]) {
-      return PianoChoiceOurCurrentStatic;
-    }
-    if ([url isEqualToString:@"file:///System/Library/Wallpapers/.default/DefaultAerial.jpg"]) {
-      return PianoChoiceOurCurrentStatic;
+    if ((stockURLString.length && [url isEqualToString:stockURLString]) ||
+        [url isEqualToString:@"file:///System/Library/Wallpapers/.default/DefaultAerial.jpg"]) {
+      // Up to 1.3.0 the type was imageFile: macOS cannot read that and plays the Aerial in its place.
+      return [@"systemDesktopPicture" isEqual:choiceConfiguration(choice)[@"type"]] ? PianoChoiceOurCurrentStatic : PianoChoiceLegacyStatic;
     }
     if ([url isEqualToString:@"file:///System/Library/CoreServices/DefaultDesktop.heic"] ||
         [url isEqualToString:@"file:///System/Library/Wallpapers/.default/DefaultAerial.heic"] ||
@@ -194,20 +202,24 @@ static BOOL inspectScopeNode(NSDictionary *scopeNode, NSString *stockURLString,
 
 static BOOL scopeIsCleanCurrentStatic(NSDictionary *scopeNode, NSString *stockURLString) {
   if (![scopeNode isKindOfClass:[NSDictionary class]]) return NO;
-  if (![@"linked" isEqual:scopeNode[@"Type"]]) return NO;
+  // One picture for the desktop, lock and idle screen: linked, or as macOS splits it, with the same picture in both parts.
+  const BOOL both = [@"individual" isEqual:scopeNode[@"Type"]] && scopeNode[@"Desktop"] && scopeNode[@"Idle"];
+  if (![@"linked" isEqual:scopeNode[@"Type"]] && !both) return NO;
   BOOL cur = NO, bad = NO, custom = NO;
   if (!inspectScopeNode(scopeNode, stockURLString, &cur, &bad, &custom)) return NO;
   return cur && !bad && !custom;
 }
 
+// The choice as macOS 27.3 writes it for NSWorkspace's setDesktopImageURL. With the type imageFile the image extension fails with
+// NSCocoaErrorDomain 4865 ("Failed to create Wallpaper") and the agent plays the default Aerial (pad1, 2026-12-30).
 static NSDictionary *makeStaticLinkedNode(NSString *stockURLString) {
   NSData *cfg = binaryPlist(@{
-    @"type": @"imageFile",
+    @"type": @"systemDesktopPicture",
     @"url": @{@"relative": stockURLString},
   });
   NSDictionary *choice = @{
     @"Configuration": cfg ?: [NSData data],
-    @"Files": @[@{@"relative": stockURLString}],
+    @"Files": @[],
     @"Provider": @"com.apple.wallpaper.choice.image",
   };
   NSDate *now = [NSDate dateWithTimeIntervalSince1970:1794441600.0]; // 2026-11-12T00:00:00Z deterministic fallback
@@ -335,32 +347,47 @@ static NSUInteger restartUserWallpaperDaemonsByExactPID(BOOL isTest, NSString *t
   return endUserProcesses(@[@"WallpaperAgent", @"WallpaperAerialsExtension"], isTest, testLogPath);
 }
 
-// Only a positive still choice can turn aerials off. A default Idle slot beside an image and the
-// SystemDefault fallback are not active desktops. Explicit choices can be local to a display or Space.
+// A default Idle slot beside an image and the SystemDefault fallback are not active desktops.
+// Explicit choices can be local to a display or Space.
 typedef struct {
-  BOOL still, needsExtension, preserve, oldSeed;
+  BOOL still, aerial, preserve, oldSeed;
 } StoreChoice;
+
+static BOOL isStillProvider(NSString *provider) {
+  return [@[@"com.apple.wallpaper.choice.image", @"com.apple.wallpaper.choice.photos", @"com.apple.wallpaper.choice.color"]
+      containsObject:provider.lowercaseString];
+}
+
+// The choices of a slot's content: an array, or one dictionary or a dictionary of them. nil: none, or a form not known here.
+static NSArray *contentChoices(NSDictionary *content) {
+  id choices = content[@"Choices"];
+  if ([choices isKindOfClass:[NSDictionary class]]) choices = choices[@"Provider"] ? @[choices] : [choices allValues];
+  return [choices isKindOfClass:[NSArray class]] ? choices : nil;
+}
+
+// The Golden Gate sunset Aerial is stored as Provider "default" too when the user picks it in System Settings, but with option values
+// ({values = {}}). The placeholder macOS makes by itself has the string "$null" there (pad1 and a Mac, 27.3 and 27.2.1).
+static BOOL defaultWasPicked(NSDictionary *content) {
+  return [content[@"EncodedOptionValues"] ?: content[@"OptionValues"] isKindOfClass:[NSData class]];
+}
 
 static void inspectSlot(id node, BOOL idle, NSString *stock, StoreChoice *result) {
   if (![node isKindOfClass:[NSDictionary class]]) return;
   id content = node[@"Content"] ?: node;
   if (![content isKindOfClass:[NSDictionary class]]) return;
-  id choices = content[@"Choices"];
-  if ([choices isKindOfClass:[NSDictionary class]]) choices = choices[@"Provider"] ? @[choices] : [choices allValues];
-  if (![choices isKindOfClass:[NSArray class]]) return;
+  NSArray *choices = contentChoices(content);
   for (id choice in choices) {
     if (![choice isKindOfClass:[NSDictionary class]]) continue;
     id provider = choice[@"Provider"];
     if (![provider isKindOfClass:[NSString class]] || ![provider length]) continue;
     NSString *name = [provider lowercaseString];
     if ([name isEqualToString:@"default"]) {
-      if (!idle) result->needsExtension = YES;
-      result->oldSeed = YES;
+      if (!idle) result->aerial = YES;
+      if (defaultWasPicked(content)) result->preserve = YES;
+      else result->oldSeed = YES;
       continue;
     }
-    if ([name isEqualToString:@"com.apple.wallpaper.choice.image"] ||
-        [name isEqualToString:@"com.apple.wallpaper.choice.photos"] ||
-        [name isEqualToString:@"com.apple.wallpaper.choice.color"]) {
+    if (isStillProvider(name)) {
       if (!idle) result->still = YES;
       PianoChoiceKind kind = classifyChoice(choice, stock);
       if (kind == PianoChoiceLegacyStatic) result->oldSeed = YES;
@@ -368,7 +395,7 @@ static void inspectSlot(id node, BOOL idle, NSString *stock, StoreChoice *result
     } else {
       // Includes WallpaperAerialsExtension, choice.aerials, extension.aerials and new providers.
       result->preserve = YES;
-      result->needsExtension = YES;
+      result->aerial = YES;
     }
   }
 }
@@ -396,50 +423,44 @@ static StoreChoice inspectStore(NSDictionary *store, NSString *stock) {
   return result;
 }
 
-static BOOL aerialsWanted(NSString *wpDir, NSString *indexPath) {
-  id store = loadPlistFile(indexPath);
-  StoreChoice choice = inspectStore([store isKindOfClass:[NSDictionary class]] ? store : nil, nil);
-  return !choice.still || choice.needsExtension ||
-      [[NSFileManager defaultManager] fileExistsAtPath:[wpDir stringByAppendingPathComponent:@".piano-aerials-on"]];
+// Policy 2: a store macOS can read, in which every active entry is its placeholder, our stock picture or an earlier seed.
+static BOOL storeIsUnchosen(NSDictionary *store, NSString *stock) {
+  BOOL known = NO;
+  for (NSString *key in @[@"AllSpacesAndDisplays", @"SystemDefault", @"Displays", @"Spaces"]) {
+    known = known || [store[key] isKindOfClass:[NSDictionary class]];
+  }
+  return known && !inspectStore(store, stock).preserve;
 }
 
-// Policy 3.
-static BOOL applyAerialChoice(BOOL wanted, BOOL isTest, NSString *testLogPath) {
-  const char *election = wanted ? "use" : "ignore";
-  BOOL ok = YES;
+// Policy 4, once for each user. The stamp and the old override marker are the only traces of the refusal.
+static void returnAerialExtension(NSString *wpDir, BOOL isTest, NSString *testLogPath) {
+  NSString *stamp = [wpDir stringByAppendingPathComponent:@".piano-aerials-returned"];
+  if ([[NSFileManager defaultManager] fileExistsAtPath:stamp]) return;
   if (isTest) {
-    appendTestLog(testLogPath, [NSString stringWithFormat:@"aerials: election %s sysctl %d", election, wanted]);
+    appendTestLog(testLogPath, @"aerials: election use");
   } else {
-    // A kernel without the sysctl keeps its hardware decoders, as before.
-    int value = wanted;
-    if (sysctlbyname("machdep.piano_video_aerials", NULL, NULL, &value, sizeof value) && errno != ENOENT) {
-      perror("piano-wallpaper-sync: machdep.piano_video_aerials");
-      ok = NO;
-    }
-    char *const arguments[] = {"pluginkit", "-e", (char *)election, "-i", "com.apple.wallpaper.extension.aerials", NULL};
+    char *const arguments[] = {"pluginkit", "-e", "use", "-i", "com.apple.wallpaper.extension.aerials", NULL};
     char *const environment[] = {"PATH=/usr/bin:/bin", NULL};
-    pid_t pid = 0;
+    pid_t pid = 0, done;
     int status = 0;
-    int error = posix_spawn(&pid, "/usr/bin/pluginkit", NULL, NULL, arguments, environment);
+    const int error = posix_spawn(&pid, "/usr/bin/pluginkit", NULL, NULL, arguments, environment);
     if (error) {
       fprintf(stderr, "piano-wallpaper-sync: pluginkit: %s\n", strerror(error));
-      return NO;
+      return;
     }
-    pid_t done;
     do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
-    if (done != pid || status) {
-      ok = NO;
-      fprintf(stderr, "piano-wallpaper-sync: pluginkit -e %s failed (status %d)\n", election, status);
+    if (done != pid || status) {   // no stamp: the next login tries again
+      fprintf(stderr, "piano-wallpaper-sync: pluginkit -e use failed (status %d)\n", status);
+      return;
     }
   }
-  if (!wanted) endUserProcesses(@[@"WallpaperAerialsExtension"], isTest, testLogPath);
-  if (!ok) return NO;
-  printf("piano-wallpaper-sync: aerial extension %s\n", wanted ? "enabled" : "ignored: a still picture is chosen");
-  fflush(stdout);
-  return YES;
+  unlink([wpDir stringByAppendingPathComponent:@".piano-aerials-on"].fileSystemRepresentation);
+  [[NSFileManager defaultManager] createDirectoryAtPath:wpDir withIntermediateDirectories:YES attributes:nil error:NULL];
+  [[NSData data] writeToFile:stamp options:NSDataWritingAtomic error:NULL];
+  printf("piano-wallpaper-sync: aerial extension enabled\n");
 }
 
-// Policy 4. The value belongs to this user on this host, where System Settings keeps it.
+// Policy 5. The value belongs to this user on this host, where System Settings keeps it.
 static void defaultScreenSaverOff(BOOL isTest, NSString *testLogPath) {
   if (isTest) {
     appendTestLog(testLogPath, @"screensaver: idleTime 0 unless set");
@@ -470,10 +491,177 @@ static dispatch_source_t watchPath(NSString *path, dispatch_block_t changed) {
   return source;
 }
 
-static void followStore(NSString *wpDir, NSString *indexPath, BOOL isTest, NSString *testLogPath, NSWorkspace *workspace) {
+static NSArray *slotProviders(id slot) {
+  id content = [slot isKindOfClass:[NSDictionary class]] ? slot[@"Content"] : nil;
+  if (![content isKindOfClass:[NSDictionary class]] || !content[@"Choices"]) return @[];
+  NSArray *choices = contentChoices(content);
+  if (!choices) return @[@""];   // something is there that is not understood: not an unchosen slot
+  NSMutableArray *providers = [NSMutableArray array];
+  for (id choice in choices) {
+    id provider = [choice isKindOfClass:[NSDictionary class]] ? choice[@"Provider"] : nil;
+    [providers addObject:[provider isKindOfClass:[NSString class]] ? provider : @""];
+  }
+  return providers;
+}
+
+// Absent, or only macOS's own placeholder: nobody chose it.
+static BOOL slotIsUnchosen(id slot) {
+  if ([slot isKindOfClass:[NSDictionary class]] && [slot[@"Content"] isKindOfClass:[NSDictionary class]] &&
+      defaultWasPicked(slot[@"Content"])) return NO;
+  for (NSString *provider in slotProviders(slot)) {
+    if ([provider caseInsensitiveCompare:@"default"] != NSOrderedSame) return NO;
+  }
+  return YES;
+}
+
+// The scope with its desktop wallpaper on the idle screen too, or the scope itself when there is nothing to repair.
+static id linkDesktopScope(id scope, NSMutableArray *repaired) {
+  if (![scope isKindOfClass:[NSDictionary class]] || ![@[@"individual", @"desktop"] containsObject:scope[@"Type"] ?: @""] ||
+      slotIsUnchosen(scope[@"Desktop"]) || !slotIsUnchosen(scope[@"Idle"])) {
+    return scope;
+  }
+  NSDictionary *desktop = scope[@"Desktop"];
+  [repaired addObject:@[desktop[@"Content"], desktop[@"LastSet"] ?: @0]];
+  return @{@"Type": @"linked", @"Linked": desktop};
+}
+
+static id linkDesktopScopes(id scopes, NSMutableArray *repaired) {
+  if (![scopes isKindOfClass:[NSDictionary class]]) return scopes;
+  NSMutableDictionary *result = [scopes mutableCopy];
+  for (id key in [[scopes allKeys] sortedArrayUsingSelector:@selector(compare:)]) result[key] = linkDesktopScope(scopes[key], repaired);
+  return result;
+}
+
+static BOOL scopeChoosesIdle(id scope) {
+  if (![scope isKindOfClass:[NSDictionary class]]) return NO;
+  return !slotIsUnchosen([@"linked" isEqual:scope[@"Type"]] ? scope[@"Linked"] : scope[@"Idle"]);
+}
+
+static NSDictionary *linkDesktopStore(NSDictionary *store, NSMutableArray *repaired) {
+  NSMutableDictionary *result = [store mutableCopy];
+  NSMutableArray *others = [NSMutableArray array];   // every scope but AllSpacesAndDisplays
+  if ([store[@"Displays"] isKindOfClass:[NSDictionary class]]) [others addObjectsFromArray:[store[@"Displays"] allValues]];
+  result[@"Displays"] = linkDesktopScopes(store[@"Displays"], repaired);
+  if ([store[@"Spaces"] isKindOfClass:[NSDictionary class]]) {
+    NSMutableDictionary *spaces = [store[@"Spaces"] mutableCopy];
+    for (id key in [[store[@"Spaces"] allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+      if (![spaces[key] isKindOfClass:[NSDictionary class]]) continue;
+      NSMutableDictionary *space = [spaces[key] mutableCopy];
+      if (space[@"Default"]) [others addObject:space[@"Default"]];
+      if ([space[@"Displays"] isKindOfClass:[NSDictionary class]]) [others addObjectsFromArray:[space[@"Displays"] allValues]];
+      space[@"Default"] = linkDesktopScope(space[@"Default"], repaired);
+      space[@"Displays"] = linkDesktopScopes(space[@"Displays"], repaired);
+      spaces[key] = space;
+    }
+    result[@"Spaces"] = spaces;
+  }
+  // Type desktop leaves the idle picture to the other scopes. One the user chose there would be hidden by a linked scope.
+  BOOL idleElsewhere = NO;
+  if ([@"desktop" isEqual:[store[@"AllSpacesAndDisplays"] isKindOfClass:[NSDictionary class]] ? store[@"AllSpacesAndDisplays"][@"Type"] : nil]) {
+    for (id scope in others) idleElsewhere = idleElsewhere || scopeChoosesIdle(scope);
+  }
+  if (!idleElsewhere) result[@"AllSpacesAndDisplays"] = linkDesktopScope(store[@"AllSpacesAndDisplays"], repaired);
+  return result;
+}
+
+static NSDictionary *stockScopes(id scopes, NSDictionary *linked, NSString *stock, BOOL *changed) {
+  if (![scopes isKindOfClass:[NSDictionary class]]) {
+    *changed = YES;
+    return @{};
+  }
+  NSMutableDictionary *result = [scopes mutableCopy];
+  for (id key in scopes) {
+    if (scopeIsCleanCurrentStatic(scopes[key], stock)) continue;
+    result[key] = linked;
+    *changed = YES;
+  }
+  return result;
+}
+
+static NSDictionary *normalizeStaticStore(NSDictionary *existing, NSString *stock, BOOL *outChanged) {
+  NSMutableDictionary *store = [existing isKindOfClass:[NSDictionary class]] ? [existing mutableCopy] : [NSMutableDictionary dictionary];
+  NSDictionary *linked = scopeIsCleanCurrentStatic(store[@"AllSpacesAndDisplays"], stock) ? store[@"AllSpacesAndDisplays"]
+                                                                                          : makeStaticLinkedNode(stock);
+  BOOL changed = NO;
+  for (NSString *key in @[@"AllSpacesAndDisplays", @"SystemDefault"]) {
+    if (scopeIsCleanCurrentStatic(store[key], stock)) continue;
+    store[key] = linked;
+    changed = YES;
+  }
+  store[@"Displays"] = stockScopes(store[@"Displays"], linked, stock, &changed);
+  // A Space is a Default and Displays. Earlier versions put a picture in its place, which macOS cannot read.
+  NSMutableDictionary *spaces = [NSMutableDictionary dictionary];
+  if ([store[@"Spaces"] isKindOfClass:[NSDictionary class]]) {
+    for (id key in store[@"Spaces"]) {
+      NSDictionary *space = [store[@"Spaces"][key] isKindOfClass:[NSDictionary class]] ? store[@"Spaces"][key] : @{};
+      const BOOL clean = scopeIsCleanCurrentStatic(space[@"Default"], stock);
+      changed = changed || !clean;
+      spaces[key] = @{@"Default": clean ? space[@"Default"] : linked, @"Displays": stockScopes(space[@"Displays"], linked, stock, &changed)};
+    }
+  } else {
+    changed = YES;
+  }
+  store[@"Spaces"] = spaces;
+  if (outChanged) *outChanged = changed;
+  return store;
+}
+
+// The least time between two repairs of the same choice.
+#ifndef REPAIR_AGAIN_SECONDS
+#define REPAIR_AGAIN_SECONDS 60
+#endif
+
+typedef struct {
+  NSArray *__strong what;
+  uint64_t when;
+} LastRepair;
+
+// Policies 2 and 3. A new choice has a new LastSet. The same scopes again mean that macOS put them back: at once, because of the
+// restart, and then they wait for the next change of the store or sleep of the screen; or later, and then they are repaired again.
+static void repairStore(NSString *home, NSString *stock, LastRepair *last, BOOL isTest, NSString *testLogPath) {
+  NSString *indexPath = [home stringByAppendingPathComponent:@"Library/Application Support/com.apple.wallpaper/Store/Index.plist"];
+  NSData *before = [NSData dataWithContentsOfFile:indexPath];
+  id store = loadPlistFile(indexPath);
+  if (![store isKindOfClass:[NSDictionary class]]) return;
+  NSMutableArray *repaired = [NSMutableArray array];
+  NSDictionary *result;
+  const BOOL unchosen = stock.length && storeIsUnchosen(store, stock);
+  if (unchosen) {
+    BOOL changed = NO;
+    result = normalizeStaticStore(store, stock, &changed);
+    if (changed) [repaired addObject:@"default"];
+  } else {
+    result = linkDesktopStore(store, repaired);
+  }
+  if (!repaired.count) return;
+  const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+  if ([repaired isEqual:last->what] && now - last->when < REPAIR_AGAIN_SECONDS * NSEC_PER_SEC) {
+    printf("piano-wallpaper-sync: macOS put the same choice back at once; left for now\n");
+    fflush(stdout);
+    return;
+  }
+  // A choice made since the read has woken the watcher again; it must not be overwritten.
+  if (![before isEqual:[NSData dataWithContentsOfFile:indexPath]]) return;
+  if (unchosen) syncWallpaperPreferences(home, isTest);
+  if (!writeBinaryPlistAtomic(result, indexPath, 0644)) {
+    fprintf(stderr, "piano-wallpaper-sync: failed to repair Index.plist\n");
+    return;
+  }
+  last->what = repaired;
+  last->when = now;
+  const NSUInteger signaled = restartUserWallpaperDaemonsByExactPID(isTest, testLogPath);
+  printf("piano-wallpaper-sync: %s (signaled=%lu)\n",
+         unchosen ? "no wallpaper chosen: the still stock picture is on every screen" : "the desktop wallpaper is the idle picture too",
+         (unsigned long)signaled);
+  fflush(stdout);
+}
+
+static void followStore(NSString *home, NSString *stock, BOOL isTest, NSString *testLogPath, NSWorkspace *workspace) {
+  NSString *wpDir = [home stringByAppendingPathComponent:@"Library/Application Support/com.apple.wallpaper"];
+  NSString *indexPath = [wpDir stringByAppendingPathComponent:@"Store/Index.plist"];
   __block dispatch_source_t directory, file, parent;
-  __block NSInteger applied = -1;
-  __block BOOL settings = NO, active = YES;
+  __block LastRepair last = {};
+  __block BOOL settings = NO;
   dispatch_source_t settled = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
   void (^schedule)(int64_t) = ^(int64_t delay) {
     dispatch_source_set_timer(settled, dispatch_time(DISPATCH_TIME_NOW, delay), DISPATCH_TIME_FOREVER, 0);
@@ -481,43 +669,36 @@ static void followStore(NSString *wpDir, NSString *indexPath, BOOL isTest, NSStr
   dispatch_block_t changed = ^{ schedule(250 * NSEC_PER_MSEC); };
   dispatch_source_set_event_handler(settled, ^{
     @autoreleasepool {
-      if (!active) return;   // The decoder sysctl is shared across login sessions.
       if (file) dispatch_source_cancel(file);
       if (directory) dispatch_source_cancel(directory);
       if (parent) dispatch_source_cancel(parent);
-      parent = watchPath(wpDir, changed);   // Store replacement or --aerials marker
+      parent = watchPath(wpDir, changed);   // Store replacement
       directory = watchPath(indexPath.stringByDeletingLastPathComponent, changed);
       file = watchPath(indexPath, changed);
-      BOOL wanted = settings || aerialsWanted(wpDir, indexPath);
-      if (applied != wanted) applied = applyAerialChoice(wanted, isTest, testLogPath) ? wanted : -1;
-      if (applied < 0 || !parent || !directory || !file) schedule(5 * NSEC_PER_SEC);
+      if (!settings) {
+        LastRepair repair = last;
+        repairStore(home, stock, &repair, isTest, testLogPath);
+        last = repair;
+      }
+      if (!parent) schedule(5 * NSEC_PER_SEC);   // a missing Store or Index.plist wakes the watch above it
     }
   });
-  // An ignored provider can disappear from the picker. Make it available before a selection exists.
-  // Return to the store's decision when Settings leaves the foreground or the screen sleeps.
+  // A repair restarts the wallpaper agent, so it waits until Settings leaves the foreground or the screen sleeps.
   if (workspace) {
     NSNotificationCenter *center = workspace.notificationCenter;
     NSString *bundle = @"com.apple.systempreferences";
-    [center addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:[NSOperationQueue mainQueue]
-                   usingBlock:^(NSNotification *note) { (void)note; active = NO; }];
-    [center addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue]
-                   usingBlock:^(NSNotification *note) {
-      (void)note;
-      active = YES;
-      applied = -1;
-      settings = [bundle isEqual:workspace.frontmostApplication.bundleIdentifier];
-      schedule(0);
-    }];
-    for (NSString *event in @[NSWorkspaceWillLaunchApplicationNotification, NSWorkspaceDidActivateApplicationNotification,
-                              NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceScreensDidSleepNotification]) {
+    for (NSString *event in @[NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+                              NSWorkspaceScreensDidSleepNotification]) {
       [center addObserverForName:event object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
         BOOL picker = [bundle isEqual:app.bundleIdentifier];
         if ([note.name isEqual:NSWorkspaceDidTerminateApplicationNotification]) {
           if (!picker) return;
           picker = NO;
-        } else if ([note.name isEqual:NSWorkspaceWillLaunchApplicationNotification] && !picker) return;
-        if (settings != picker) { settings = picker; schedule(0); }
+        }
+        // The sleeping screen is also the moment for a repair that was left: nobody sees it, and the lock screen comes next.
+        const BOOL sleeping = [note.name isEqual:NSWorkspaceScreensDidSleepNotification];
+        if (settings != picker || sleeping) { settings = picker; schedule(0); }
       }];
     }
     settings = [bundle isEqual:workspace.frontmostApplication.bundleIdentifier];
@@ -578,56 +759,12 @@ static void registerDesktopImageWithWorkspace(NSURL *stockURL, BOOL isTest,
   }
 }
 
-static NSDictionary *normalizeStaticStore(NSDictionary *existing, NSString *stockURLString, BOOL *outChanged) {
-  NSMutableDictionary *store = [existing isKindOfClass:[NSDictionary class]]
-      ? [existing mutableCopy]
-      : [NSMutableDictionary dictionary];
-  NSDictionary *staticLinked = nil;
-  if (scopeIsCleanCurrentStatic(store[@"AllSpacesAndDisplays"], stockURLString)) {
-    staticLinked = [store[@"AllSpacesAndDisplays"] copy];
-  } else {
-    staticLinked = makeStaticLinkedNode(stockURLString);
-  }
-  BOOL changed = NO;
-  for (NSString *topKey in @[@"AllSpacesAndDisplays", @"Idle", @"SystemDefault"]) {
-    if (!scopeIsCleanCurrentStatic(store[topKey], stockURLString)) {
-      store[topKey] = staticLinked;
-      changed = YES;
-    }
-  }
-  for (NSString *mapKey in @[@"Displays", @"Spaces"]) {
-    if (![store[mapKey] isKindOfClass:[NSDictionary class]]) {
-      store[mapKey] = @{};
-      changed = YES;
-      continue;
-    }
-    NSDictionary *oldMap = store[mapKey];
-    NSMutableDictionary *newMap = [NSMutableDictionary dictionaryWithCapacity:oldMap.count];
-    BOOL mapChanged = NO;
-    for (id key in oldMap) {
-      id val = oldMap[key];
-      if ([val isKindOfClass:[NSDictionary class]] && scopeIsCleanCurrentStatic(val, stockURLString)) {
-        newMap[key] = val;
-      } else {
-        newMap[key] = staticLinked;
-        mapChanged = YES;
-      }
-    }
-    if (mapChanged) {
-      store[mapKey] = newMap;
-      changed = YES;
-    }
-  }
-  if (outChanged) *outChanged = changed;
-  return store;
-}
-
 static int applyStaticStore(NSString *home, BOOL isTest, BOOL checkOnly, NSDictionary<NSString *, NSString *> *env);
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const char *mode = argc > 1 ? argv[1] : "--apply";
-    // Read-only boot query for still-wallpaper.sh, before the Aqua uid check. No preferences or plugin changes.
+    // Read-only boot query for still-wallpaper.sh, before the Aqua uid check. Nothing is changed.
     if (argc == 3 && !strcmp(mode, "--is-seed")) {
       NSString *path = [NSString stringWithUTF8String:argv[2]];
       id store = path ? loadPlistFile(path) : nil;
@@ -638,12 +775,13 @@ int main(int argc, const char *argv[]) {
     }
     if (argc == 3 && !strcmp(mode, "--is-still")) {
       NSString *index = [NSString stringWithUTF8String:argv[2]];
-      return !index || aerialsWanted(index.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent, index);
+      id store = index ? loadPlistFile(index) : nil;
+      StoreChoice choice = inspectStore([store isKindOfClass:[NSDictionary class]] ? store : nil, nil);
+      return !choice.still || choice.aerial;
     }
     const BOOL checkOnly = argc == 2 && !strcmp(mode, "--check"), session = argc == 2 && !strcmp(mode, "--session");
-    const BOOL force = argc == 3 && !strcmp(mode, "--aerials") && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"));
-    if (!checkOnly && !session && !force && !(argc <= 2 && !strcmp(mode, "--apply"))) {
-      fprintf(stderr, "usage: piano-wallpaper-sync [--apply | --session | --check | --aerials on|off]\n");
+    if (!checkOnly && !session && !(argc <= 2 && !strcmp(mode, "--apply"))) {
+      fprintf(stderr, "usage: piano-wallpaper-sync [--apply | --session | --check]\n");
       return 2;
     }
 
@@ -654,31 +792,17 @@ int main(int argc, const char *argv[]) {
     NSString *home = isTest ? testHome : NSHomeDirectory();
     if (!home.length) return 0;
     NSString *wpDir = [home stringByAppendingPathComponent:@"Library/Application Support/com.apple.wallpaper"];
-    NSString *indexPath = [wpDir stringByAppendingPathComponent:@"Store/Index.plist"];
     NSString *testLogPath = env[@"PIANO_WALLPAPER_SYNC_LOG"];
-
-    if (force) {
-      NSString *marker = [wpDir stringByAppendingPathComponent:@".piano-aerials-on"];
-      if (!strcmp(argv[2], "off")) {
-        if (unlink(marker.fileSystemRepresentation) != 0 && errno != ENOENT) {
-          perror("piano-wallpaper-sync: cannot clear aerial override");
-          return 1;
-        }
-      } else {
-        [[NSFileManager defaultManager] createDirectoryAtPath:wpDir withIntermediateDirectories:YES attributes:nil error:NULL];
-        if (![[NSData data] writeToFile:marker options:NSDataWritingAtomic error:NULL]) {
-          fprintf(stderr, "piano-wallpaper-sync: cannot write %s\n", marker.fileSystemRepresentation);
-          return 1;
-        }
-      }
-      return applyAerialChoice(aerialsWanted(wpDir, indexPath), isTest, testLogPath) ? 0 : 1;
-    }
 
     const int result = applyStaticStore(home, isTest, checkOnly, env);
     if (checkOnly) return result;
     defaultScreenSaverOff(isTest, testLogPath);
-    if (session) followStore(wpDir, indexPath, isTest, testLogPath, isTest ? nil : [NSWorkspace sharedWorkspace]);
-    return applyAerialChoice(aerialsWanted(wpDir, indexPath), isTest, testLogPath) ? result : 1;
+    returnAerialExtension(wpDir, isTest, testLogPath);
+    NSString *stock = resolveStockWallpaperURL(env[@"PIANO_WALLPAPER_STOCK"]).absoluteString;
+    if (session) followStore(home, stock, isTest, testLogPath, isTest ? nil : [NSWorkspace sharedWorkspace]);
+    LastRepair last = {};
+    repairStore(home, stock, &last, isTest, testLogPath);
+    return result;
   }
 }
 
@@ -704,15 +828,13 @@ static int applyStaticStore(NSString *home, BOOL isTest, BOOL checkOnly, NSDicti
     if (checkOnly) {
       BOOL allClean = existing &&
           scopeIsCleanCurrentStatic(existing[@"AllSpacesAndDisplays"], stockURLString) &&
-          scopeIsCleanCurrentStatic(existing[@"Idle"], stockURLString) &&
           scopeIsCleanCurrentStatic(existing[@"SystemDefault"], stockURLString);
       printf("piano-wallpaper-sync: stamped=%d static_pinned=%d\n", stamped ? 1 : 0, allClean ? 1 : 0);
       return 0;
     }
 
     // Check every choice before NSWorkspace or the repair pass can replace a per-display or idle selection.
-    StoreChoice choice = inspectStore(existing, stockURLString);
-    if (choice.preserve || (!choice.still && !choice.needsExtension && [fm fileExistsAtPath:indexPath])) {
+    if (existing ? !storeIsUnchosen(existing, stockURLString) : [fm fileExistsAtPath:indexPath]) {
       if (!stamped) [[NSData data] writeToFile:stampPath options:NSDataWritingAtomic error:NULL];
       printf("piano-wallpaper-sync: %s\n", stamped ? "user choice active; untouched" : "kept custom user choice");
       return 0;
@@ -739,28 +861,6 @@ static int applyStaticStore(NSString *home, BOOL isTest, BOOL checkOnly, NSDicti
       return 0;
     }
 
-    // Already stamped (.piano-static-v110 exists): never override a user choice (custom image, color, or manual Aerial).
-    BOOL cur = NO, bad = NO, custom = NO;
-    BOOL hasPrimary = inspectScopeNode(existing[@"AllSpacesAndDisplays"], stockURLString, &cur, &bad, &custom);
-    if (!hasPrimary || custom || (!cur && bad)) {
-      printf("piano-wallpaper-sync: user choice active; untouched\n");
-      return 0;
-    }
-
-    // Primary desktop choice is still our default static image: heal Idle/SystemDefault/Displays only if one drifted.
-    BOOL changed = NO;
-    NSDictionary *healed = normalizeStaticStore(existing, stockURLString, &changed);
-    if (!changed) {
-      printf("piano-wallpaper-sync: static wallpaper verified\n");
-      return 0;
-    }
-    syncWallpaperPreferences(home, isTest);
-    if (!writeBinaryPlistAtomic(healed, indexPath, 0644)) {
-      fprintf(stderr, "piano-wallpaper-sync: failed to heal Index.plist\n");
-      return 1;
-    }
-    NSUInteger signaled = restartUserWallpaperDaemonsByExactPID(isTest, testLogPath);
-    printf("piano-wallpaper-sync: healed drifted scope (signaled=%lu)\n", (unsigned long)signaled);
-    return 0;
+    return 0;   // repairStore does the rest, at every login and while the session runs
   }
 }

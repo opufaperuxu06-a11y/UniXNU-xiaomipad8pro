@@ -269,6 +269,20 @@ class HostInstallTest(unittest.TestCase):
         self.assertIn('解锁', result.stderr)
         self.assertFalse(any('boot' in entry for entry in self.read_log()))
 
+    def test_08b_a_value_fastboot_does_not_give_is_left_to_the_tablet(self):
+        whole = {'product': 'piano', 'unlocked': 'yes', 'current-slot': 'a'}
+        for missing in (('product',), ('unlocked',), ('current-slot',), tuple(whole)):
+            with self.subTest(missing=missing):
+                self.set_state({'devices': ['TESTDEV1'],
+                                'props': {'*': {key: value for key, value in whole.items() if key not in missing}}})
+                result = self.run_sh()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stderr.count('[警告] fastboot 没有返回') + result.stderr.count('[警告] 没有读到'), len(missing))
+                self.assertIn(['-s', 'TESTDEV1', 'boot', str(self.image)], self.read_log())
+        text = INSTALL_CMD.read_text()
+        for name in ('PRODUCT_RAW', 'UNLOCKED_RAW', 'SLOT'):
+            self.assertIn(f'if not defined {name} ', text)
+
     def test_09_slot_b_refused_and_fix_slot_a(self):
         import pty
         self.set_state({
@@ -645,6 +659,17 @@ class HostInstallTest(unittest.TestCase):
             os.close(slave_fd)
             os.close(master_fd)
             srv_proc.wait(timeout=5)
+
+    def test_16_every_refusal_of_a_tablet_or_a_file_is_in_english_too(self):
+        """The line after what was found says it in English, with what was (not) written and one next step."""
+        written = re.compile(r'(Nothing was written to the tablet|No system partition was written)[:.] \w')
+        after_options = INSTALL_SH.read_text().split('\nprint_banner\n')[1]
+        for name, text, start, other in (('install.sh', after_options, r'die "|\[错误\]', '--prefetch|预下载'),
+                                         ('install.cmd', INSTALL_CMD.read_text(), r'echo \[错误\]', '--prefetch|预下载|选项 |未知参数')):
+            lines = text.splitlines()
+            refusals = [i for i, line in enumerate(lines) if re.search(start, line) and not re.search(other, line)]
+            self.assertEqual(len(refusals), 16, name)
+            self.assertEqual([lines[i] for i in refusals if not written.search(lines[i + 1])], [], name)
 
 
 if __name__ == '__main__':

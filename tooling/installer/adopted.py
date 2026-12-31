@@ -11,6 +11,7 @@ import sys
 import uuid
 
 from board import REPO
+from layout import Refusal
 import menu_config
 
 for folder in ('tooling/linux-build', 'tooling/adt'):
@@ -65,7 +66,7 @@ class System:
 
     def require_pool_only(self):
         if not self.uses_pool_only:
-            raise ValueError(NON_POOL_REFUSAL)
+            raise Refusal(NON_POOL_REFUSAL, 'old-macos-store')
 
     @property
     def added(self):
@@ -79,7 +80,8 @@ class System:
         for module in modules:
             trust_gate.check_module(module)
         if not all(module in modules for module in theirs):
-            raise ValueError('The installed macOS is not the one this version carries, and a computer installed it: update it from there, '
+            raise ValueError('已安装的 macOS 与这个版本带的不同，而且是用电脑装的（macOS 未改动）：请用电脑更新，或选择“重装 macOS”（会清空它） / '
+                             'The installed macOS is not the one this version carries, and a computer installed it: update it from there, '
                              'or choose reinstall-macos, which erases it. macOS was not changed')
         signed, _ = trust_gate.signable_records(list(records))
         if unsigned := [r['path'] for r in signed if not r['cdhash']]:

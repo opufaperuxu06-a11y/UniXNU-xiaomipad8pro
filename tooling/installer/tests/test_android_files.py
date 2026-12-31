@@ -104,11 +104,12 @@ class Android(unittest.TestCase):
         self.assertTrue(all('-o ro' in part for c in self.shell.commands if 'mount -t' in c for part in c.split(';')[1].split('||')))
         self.assertEqual(list((self.root / 'run/stock').glob('*_a')), [])   # every mount is gone
 
-    def test_an_unknown_android_is_refused_and_unmounted(self):
+    def test_an_unknown_android_is_taken_for_the_newest_one_and_unmounted(self):
         self.put('vendor_a/firmware/gpu.fw', b'odd')
-        with mock.patch.object(stock_firmware, 'sets', lambda: [self.known(b'old'), self.known(b'new')]):
-            with self.assertRaisesRegex(ValueError, 'none this version knows'), stock_firmware.stock(self.shell) as reader:
-                stock_firmware.installed_set(reader)
+        old, new = self.known(b'old'), self.known(b'new')
+        old['id'], new['id'] = 'os3', 'os4'
+        with mock.patch.object(stock_firmware, 'sets', lambda: [new, old]), stock_firmware.stock(self.shell) as reader:
+            self.assertEqual(stock_firmware.installed_set(reader)['id'], 'os4')
         self.assertIn('umount /run/stock/vendor_a', self.shell.commands[-2])
         self.assertIn('dmsetup remove stock-vendor_a', self.shell.commands[-1])
 
@@ -277,8 +278,17 @@ class Android(unittest.TestCase):
         self.assertEqual(Path(command[command.index('--input') + 1]).name, 'piano_nova_csot_thp_config.ini')
         self.assertEqual(command[command.index('--output') + 1], self.root / touch.CALIBRATION.lstrip('/'))
 
-        # Both CSOT and BOE panels get "invert_y": true in /run/piano/thp-calibration.json so BOE Y-axis is upright too.
+        # A configuration in another form, or none: electrodes at even distances, in the form piano-thp-live reads.
         import json as _json
+        for breaks in (lambda: None, lambda: [p.unlink() for p in self.root.rglob('piano_nova_*.ini')]):
+            breaks()
+            touch.calibrate(self.shell, touch.controller(self.shell))
+            even = _json.loads((self.root / touch.CALIBRATION.lstrip('/')).read_text())
+            rows, columns = even['calibration']['row_map'], even['calibration']['column_map']
+            self.assertEqual((len(rows), len(columns), rows, columns), (40, 60, sorted(set(rows)), sorted(set(columns))))
+            self.assertTrue(rows[-1] < 2136 and columns[-1] < 3200 and even['invert_y'])
+
+        # Both CSOT and BOE panels get "invert_y": true in /run/piano/thp-calibration.json so BOE Y-axis is upright too.
         xmap = ', '.join(str(r * 50) for r in range(40) for _ in range(60))
         ymap = ', '.join(str(c * 50) for _ in range(40) for c in range(60))
         for panel, vendor_id in (('boe', 26), ('csot', 4)):
@@ -474,11 +484,9 @@ class Android(unittest.TestCase):
 
             # Corrupt non-ELF vpu35_4v.mbn or oversized fs19xx.fsm is still rejected.
             self.put('odm_a/firmware/vpu35_4v.mbn', b'NOT_AN_ELF_HEADER' * 16)
-            with self.assertRaisesRegex(ValueError, 'do not hold vpu35_4v.mbn'):
-                stock_firmware.collect(reader, known, ['vpu35_4v.mbn'])
+            self.assertEqual(stock_firmware.collect(reader, known, ['vpu35_4v.mbn']), {})
             self.put('odm_a/firmware/fs19xx.fsm', b'X' * ((64 << 10) + 1))
-            with self.assertRaisesRegex(ValueError, 'do not hold fs19xx.fsm'):
-                stock_firmware.collect(reader, known, ['fs19xx.fsm'])
+            self.assertEqual(stock_firmware.collect(reader, known, ['fs19xx.fsm']), {})
 
 
 if __name__ == '__main__':

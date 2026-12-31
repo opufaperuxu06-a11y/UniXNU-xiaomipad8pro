@@ -14,6 +14,8 @@ import shutil
 import stat
 import subprocess
 
+from layout import Refusal, note
+
 ABL_CMDLINE = '/run/piano/abl-cmdline'   # init keeps it: this kernel's own, or the copy the boot menu puts in the device tree
 ESP_RO = '/run/piano/esp-ro'
 ESP_SERIAL_RELS = ('EFI/UniXNU/Installer/backup/backup.json', 'EFI/UniXNU/Installer/state.json')
@@ -23,6 +25,18 @@ BLKFLSBUF = 0x1261
 
 def quote(value):
     return shlex.quote(str(value))
+
+
+def kernel_name(name):
+    """A partition's name as the kernel shows it (block/partitions/efi.c utf16_le_to_7bit): the low byte of each UTF-16 unit, '!' where its
+    isprint() does not hold, up to the first 0."""
+    low = name.encode('utf-16-le', 'surrogatepass')[::2].partition(b'\0')[0]
+    return ''.join(chr(c) if 0x20 <= c <= 0x7E or c >= 0xA0 else '!' for c in low)
+
+
+def read_uevent(place):
+    """PLACE's uevent. Its PARTNAME can hold any byte from 0xA0 on, which is no UTF-8."""
+    return (place / 'uevent').read_text(encoding='latin-1')
 
 
 def cmdline_words(text):
@@ -163,24 +177,38 @@ class LocalFastboot:
                 return format(int(raw, 0), '08x')
         raise RuntimeError('Missing fastboot variable serialno')
 
-    def active_slot(self):
-        """The slot whose boot partition has the A/B active attribute (bit 50) in its GPT entry: the one ABL boots. The
-        bootloader's arguments do not say it when the boot menu started this environment."""
+    def table_slots(self):
+        """The slots whose boot partition has the A/B active attribute (bit 50) in its GPT entry."""
         active = []
         for slot in ('a', 'b'):
             uevent = self.sysfs('boot_' + slot).joinpath('uevent').read_text()
             node = re.search(r'^DEVNAME=(\S+)$', uevent, re.M)[1]
             number = re.search(r'^PARTN=(\d+)$', uevent, re.M)[1]
             info = self.shell.run(f'sgdisk -i {number} /dev/{re.sub(r"[0-9]+$", "", node)}')
-            if int(re.search(r'Attribute flags: ([0-9A-Fa-f]{16})', info)[1], 16) >> 50 & 1:
+            flags = re.search(r'Attribute flags: ([0-9A-Fa-f]{16})', info)
+            if flags and int(flags[1], 16) >> 50 & 1:
                 active.append(slot)
-        if len(active) != 1:
-            raise RuntimeError(f'Active boot slots: {active or "none"}')
-        return active[0]
+        return active
+
+    def active_slot(self):
+        """The one active slot of the table: the one ABL boots. The bootloader's arguments do not say it when the boot menu started this
+        environment."""
+        active = self.table_slots()
+        if len(active) == 1:
+            return active[0]
+        # The table does not say it, or says both: the slot the bootloader started from, where it told the kernel.
+        cmdline = self.shell.path(ABL_CMDLINE)
+        started = cmdline_words(cmdline.read_text()).get('androidboot.slot_suffix', '') if cmdline.is_file() else ''
+        note('active-slot', table='+'.join(active) or 'none', bootloader=started)
+        if started in ('_a', '_b'):
+            return started[1]
+        raise Refusal(f'Active boot slots: {active or "none"}. 无法确认活动槽位（未写入任何数据）：请先正常启动一次澎湃 OS 进入桌面，再重新启动'
+                      '安装器；仍然如此请提交反馈。请勿自行切换活动槽位。 / Which slot is active could not be confirmed (nothing was written): start '
+                      'HyperOS normally once, then start the installer again; if it says the same, send the report. Do not switch slots yourself', 'active-slot', table='+'.join(active) or 'none')
 
     def sysfs(self, name):
         for uevent in sorted(self.shell.path('/sys/class/block').glob('*/uevent')):
-            if f'PARTNAME={name}\n' in uevent.read_text() + '\n':
+            if f'PARTNAME={name}\n' in read_uevent(uevent.parent) + '\n':
                 return uevent.parent
         raise ValueError(f'No partition named {name}')
 

@@ -53,10 +53,15 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def slots_line(vendor_boot, active='a', android='a'):
+def slots_line(vendor_boot, active='a', android='a', vab=None, whole=None):
     """What slots.py reports of a tablet whose vbmeta_a describes VENDOR_BOOT."""
     size = min(4096, len(vendor_boot))
-    return f'SLOTS active={active} android={android} vendor_boot_a={size}:5a17:{sha(bytes.fromhex("5a17") + vendor_boot[:size])}'
+    line = f'SLOTS active={active} android={android} vendor_boot_a={size}:5a17:{sha(bytes.fromhex("5a17") + vendor_boot[:size])}'
+    if vab is not None:
+        line += f' vab={vab}'
+    if whole is not None:
+        line += f' whole={whole}'
+    return line
 
 
 class Tablet:
@@ -66,6 +71,7 @@ class Tablet:
             (self.root / path).mkdir(parents=True)
         self.disk = disks.factory_disk(self.root / 'store/lun0')
         self.changes, self.cut, self.log, self.table = 0, None, [], None
+        self.active_slot = 'a'
         (self.root / 'etc/piano-installer.json').write_text('{"version": "0.2.0", "url": "https://release.example/installer.img"}')
         (self.root / 'proc/cmdline').write_text(OWN + ' androidboot.serialno=fixture\n')
         (self.root / 'run/piano/abl-cmdline').write_text(OWN + ' androidboot.serialno=fixture\n')
@@ -84,6 +90,10 @@ class Tablet:
             point = self.root / 'run' / name
             if point.is_symlink():
                 point.unlink()
+
+    def is_held(self, by='blockdev'):
+        """Whether something has a partition open as BY asks the kernel to read the table again: it keeps the old one then."""
+        return False
 
     def change(self, what):
         """Before and after each change of the storage the power may go: CUT counts them down."""
@@ -118,7 +128,10 @@ class Tablet:
         for name, part in self.parts.items():
             node = block / f'sda{part["number"]}'
             node.mkdir(parents=True)
-            (node / 'uevent').write_text(f'DEVNAME=sda{part["number"]}\nPARTN={part["number"]}\nPARTNAME={name}\n')
+            # The kernel's own form of the name: low bytes, 0 ends it, '!' where C's isprint() (with 0xA0-0xFF) says no.
+            shown = bytes(ord('!') if c < 32 or 127 <= c < 160 else c for c in name.encode('utf-16-le')[::2].split(b'\0')[0])
+            (node / 'uevent').write_bytes(f'DEVNAME=sda{part["number"]}\nPARTN={part["number"]}\nPARTNAME='.encode() + shown + b'\n')
+            (node / 'start').write_text(f'{part["first"] * 8}\n')
             (node / 'size').write_text(f'{(part["last"] - part["first"] + 1) * 8}\n')
             store = self.data(name)
             if name in ('userdata', 'macos_data', 'windows_data', 'windows_msr', 'windows_c', 'windows_winre',
@@ -197,6 +210,11 @@ class Shell(LocalSerial):
             assert len(words) == 3, words   # BusyBox's takes one device
             if words[1] in ('--setrw', '--setro') and words[2] == tablet.CFG['disk']:
                 self.writable = words[1] == '--setrw'
+            if words[1] == '--rereadpt':
+                assert words[2] == tablet.CFG['disk']
+                if t.is_held():
+                    raise RuntimeError('blockdev: ioctl error on BLKRRPART: Device or resource busy')
+                t.sysfs()
         elif name == 'sync':
             t.change('sync')
         elif name == 'mkdir':
@@ -252,9 +270,18 @@ class Shell(LocalSerial):
             t.log.append(('erase', partition))
             t.change('erase')
         elif name == 'sgdisk' and words[1] == '-i':
-            return f'Attribute flags: {"003F" if words[2] == "12" else "0082"}000000000000'
+            active_num = '12' if getattr(t, 'active_slot', 'a') == 'a' else '48'
+            return f'Attribute flags: {"003F" if words[2] == active_num else "0082"}000000000000'
         elif name == 'sgdisk' and words[1].startswith('--backup='):
             self.path(words[1].split('=', 1)[1]).write_bytes(disks.report(t.disk).encode())
+            t.saved_table = bytes(disks.Gpt(t.disk).entries)
+        elif name == 'sgdisk' and words[1].startswith('--load-backup='):
+            assert self.writable and self.path(words[1].split('=', 1)[1]).is_file()
+            gpt = disks.Gpt(t.disk)
+            gpt.entries[:] = t.saved_table
+            gpt.save()
+            t.table = None
+            t.log.append(('table-back',))
         elif name == 'sgdisk' and words[1] == '--verify':
             return 'No problems found.'
         elif name == 'sgdisk':
@@ -262,7 +289,8 @@ class Shell(LocalSerial):
             t.change('table')
             disks.Gpt(t.disk).sgdisk(*words[1:-1])
             t.table = None
-            t.sysfs()
+            if not t.is_held('sgdisk'):   # it only warns then, and succeeds
+                t.sysfs()
             t.log.append(('table',))
             t.change('table')
         elif name == 'piano-self-image':
@@ -442,7 +470,7 @@ class Release:
             Path(destination).write_bytes(b'installer.img')
             check(destination)
         return dict(vars(assembly), assemble=self.assemble, assemble_beside=self.assemble_beside, update=self.update, download=download,
-                    preflight=lambda: None, store_window=lambda first, pages, part: StoreWindow(
+                    preflight=lambda: None, check_firmware=lambda shell: None, store_window=lambda first, pages, part: StoreWindow(
                         part.name, (first - part.first) * 4096, pages, first))
 
 

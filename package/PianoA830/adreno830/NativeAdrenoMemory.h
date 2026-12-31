@@ -28,10 +28,13 @@ extern "C" volatile uint64_t native_adreno_wire_stats[6];
 /* The paged SMMU can map an aligned 2 MiB block or hint a group of sixteen 4 KiB leaves.
  * Kernel-wired descriptors have no task-owned named entry for setOwnership. Bound their aggregate
  * (including scattered pieces and quarantines) even when several connections allocate concurrently.
- * Leave room for a 1 GiB weight buffer alongside other BOs. Above the budget use charged named entries.
+ * W-412: the rule of 12-16 again. A run only helps where the client's address is 64 KiB aligned (align_log2 >= 16, the Direct engine's
+ * slabs), and taking a BO in runs costs about three times the page list (measured 12-30: 256 MiB 0.13 s, 1 GiB on the page list 0.18 s,
+ * the same 18 GB/s read). Every other BO, and one above the budget, uses charged named entries.
  * chunk_stats: BOs, descriptors, misaligned runs, whole-BO fallbacks, budget fallbacks. */
 enum : size_t {NativeAdrenoChunkBytes=size_t(64)<<10,NativeAdrenoBlockBytes=size_t(2)<<20,
-               NativeAdrenoChunkBudgetBytes=size_t(2)<<30};
+               NativeAdrenoChunkBudgetBytes=size_t(256)<<20,NativeAdrenoChunkMaxBoBytes=size_t(32)<<20};
+enum : uint32_t {NativeAdrenoChunkAlignLog2=16};
 extern "C" volatile uint64_t native_adreno_chunk_stats[5];
 /* Live bytes of chunked backing counted against the budget: RESERVED with a compare/exchange at admission, before the first chunk
  * is taken (allocateChunks), so concurrent BoAlloc calls cannot all pass one read of the total and overshoot the budget; taken back
@@ -197,6 +200,7 @@ class NativeAdrenoMemory final {
     IOBufferMemoryDescriptor **chunks_=nullptr;
     uint32_t chunk_count_=0;
     bool chunked_=false;
+    bool chunk_missed_=false;   /* the last allocateChunked asked for a 64 KiB run the system could not give */
     /* The bytes this BO reserved against native_adreno_chunk_live at admission (a compare/exchange before the first chunk is
      * taken), 0 when nothing is held; releaseChunks() takes them back exactly once on a failure that returns the backing or on
      * the final release, and a quarantined BO keeps them (its chunks stay wired). The reservation is what a successful BO keeps
@@ -238,6 +242,8 @@ public:
     /* What a sparse object takes of the budget: its span, source and table entry of every page. */
     static uint64_t sparseBytes(uint64_t bytes) {return ((bytes>>12)*(sizeof(NativeAdrenoPhysicalSpan)+2*sizeof(void *))+4095)&~UINT64_C(4095);}
     bool chunked() const {return chunked_;}
+    /* Stays set after the call, whether it failed or finished on scattered pages: the client backs off (contiguousFailed). */
+    bool chunkMissed() const {return chunk_missed_;}
     uint32_t chunkCount() const {return chunk_count_;}
     static void setChunkedUser(bool enabled);
     static bool chunkedUser();

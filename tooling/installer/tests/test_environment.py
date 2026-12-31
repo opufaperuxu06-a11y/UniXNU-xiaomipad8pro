@@ -28,7 +28,11 @@ from unittest import mock
 
 INSTALLER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALLER))
+import assembly  # noqa: E402
 import environment  # noqa: E402
+from hyperos_builds import newc  # noqa: E402
+from layout import Refusal  # noqa: E402
+import network  # noqa: E402
 import transfer  # noqa: E402
 
 BOOT_BYTES = 96 << 20 >> 6   # a small boot_a
@@ -82,11 +86,14 @@ def boot_image(kernel, ramdisk, dtb, cmdline):
 
 
 class Release:
-    """An environment of VERSION: its files, and installer.img, sealed to the size of boot_a."""
+    """An environment of VERSION: its files, and installer.img, sealed to the size of boot_a. RECORD: what its initramfs says of it."""
 
-    def __init__(self, version, build=b''):
-        files = {'Image': b'kernel ' * 9999 + version.encode(), 'initramfs.img': os.urandom(BOOT_BYTES // 2) + build,
-                 'piano.dtb': b'dtb ' * 99 + version.encode()}
+    def __init__(self, version, build=b'', record=()):
+        files = {'Image': b'kernel ' * 9999 + version.encode() + build, 'piano.dtb': b'dtb ' * 99 + version.encode()}
+        self.sums = b'%064d  piano-prebuilt-kernel.tar.zst\n' % len(build)
+        meta = dict(version=version, kernel_sha256=sha(files['Image']), dtb_sha256=sha(files['piano.dtb'])) | dict(record)
+        files['initramfs.img'] = newc({'etc/piano-installer.json': json.dumps(meta).encode(), 'opt/piano/prebuilt.sha256': self.sums}) + \
+            os.urandom(BOOT_BYTES // 2) + build
         self.version = version
         self.line = 'rdinit=/init piano.initrd_sha256=' + sha(files['initramfs.img'])
         self.image = boot_image(files['Image'], files['initramfs.img'], files['piano.dtb'], self.line.encode())
@@ -262,9 +269,122 @@ class OnTheEsp(unittest.TestCase):
         damaged[damaged.index(b'dtb dtb')] ^= 1
         self.server.files['/old/installer.img'] = bytes(damaged)
         fresh = self.tablet(directory=None)
-        with self.assertRaisesRegex(RuntimeError, 'piano.dtb differs from the running environment'):
+        with self.assertRaisesRegex(ValueError, r'damaged or not the released one \(piano.dtb\)'):
             self.open(fresh).fetch_env(None)
         self.assertNotIn(OLD.directory + '/Image', self.held(fresh))
+
+    def test_another_build_of_this_version_is_put_on_the_esp(self):
+        """Feedback f1a92d08: the running installer 1.3.0 was not the build of 1.3.0 its release had, and every attempt stopped there."""
+        published = Release(OLD.version, b'published')
+        self.server.files['/old/installer.img'] = published.image
+        folder = self.tablet(directory=None)
+        tablet = self.open(folder)
+        tablet.fetch_env(None)
+        self.assertEqual(tablet.environment, (published.directory, published.line))
+        self.assertEqual(tablet.release_sums.read_bytes(), published.sums)
+        self.assertNotEqual(published.directory, OLD.directory)
+        held = self.held(folder)
+        self.assertEqual({n: d for n, d in held.items() if n.startswith(published.directory)},
+                         {f'{published.directory}/{name}': data for name, data in published.files.items()})
+        # The next attempt looks at the first page of the release's image and downloads nothing.
+        self.server.asked.clear()
+        again = self.open(folder)
+        again.fetch_env(None)
+        self.assertEqual((again.environment, again.release_sums.read_bytes(), again.env_bytes, self.held(folder)),
+                         (tablet.environment, published.sums, 0, held))
+        self.assertEqual(self.server.asked, [('/old/installer.img', 0)])
+        # The running build itself has its own list.
+        self.server.files['/old/installer.img'] = OLD.image
+        same = self.open(self.tablet(directory=None))
+        same.fetch_env(None)
+        self.assertEqual((same.environment, same.release_sums), ((OLD.directory, OLD.line), None))
+
+    def test_a_cache_with_the_running_build_installs_whatever_the_release_has(self):
+        """The computer or a USB disk brought the running build whole; the release page has another build of the version now. Nothing of the
+        page is needed, or asked for."""
+        self.server.files['/old/installer.img'] = Release(OLD.version, b'published').image
+        cache, names = self.dir / 'cache', ['piano-prebuilt-kernel.tar.zst', 'piano-prebuilt-kexts.tar.zst', 'piano-prebuilt-setup.tar.zst']
+        cache.mkdir()
+        (cache / 'installer.img').write_bytes(OLD.image)
+        for name in names:
+            (cache / name).write_bytes(b'running ' + name.encode())
+            self.server.files['/old/' + name] = b'published ' + name.encode()
+        own = self.dir / 'prebuilt.sha256'
+        own.write_text(''.join(f'{sha((cache / name).read_bytes())}  {name}\n' for name in names))
+        published = {name: sha(self.server.files['/old/' + name]) for name in ('installer.img', *names)}
+        release = types.SimpleNamespace(source=self.base + '/old', sums=own, names=names, out=self.dir / 'out')
+        for place in ('HOST_CACHE_DIR', 'usb'):
+            folders = {'include_internal': True, 'include_usb': True}
+            with self.subTest(place), mock.patch.object(network, 'release_sums', lambda url: published), \
+                    mock.patch.object(network, 'github_sums', lambda url: published), \
+                    mock.patch.object(network, 'released_initramfs', lambda url: 'f' * 64), \
+                    mock.patch.object(transfer, 'HOST_CACHE_DIR', cache) if place == 'HOST_CACHE_DIR' else \
+                    mock.patch.object(transfer, '_iter_cache_folders', lambda **where: iter([cache] if where == folders else [])):
+                self.server.asked.clear()
+                folder = self.tablet(directory=None)
+                tablet = self.open(folder)
+                tablet.fetch_env(None)
+                self.assertEqual((tablet.environment, tablet.release_sums), ((OLD.directory, OLD.line), None))
+                taken = assembly.archives(release, self.dir / f'taken-{place}', transfer.Progress(None, 'download', 0))
+                self.assertEqual([(taken / name).read_bytes() for name in names], [b'running ' + name.encode() for name in names])
+                self.assertEqual((release.sums, self.server.asked), (own, []))
+
+    def test_another_build_that_is_not_what_it_says_is_not_taken(self):
+        for record, what in ((dict(version='0.2.0-dp9'), 'version'), (dict(kernel_sha256='0' * 64), 'Image'), (dict(dtb_sha256='0' * 64), 'piano.dtb')):
+            with self.subTest(what=what):
+                self.server.files['/old/installer.img'] = Release(OLD.version, b'published', record).image
+                folder = self.tablet(directory=None)
+                with self.assertRaisesRegex(Refusal, 'damaged or not the released one') as stopped:
+                    self.open(folder).fetch_env(None)
+                self.assertEqual((stopped.exception.check, stopped.exception.seen), ('environment-damaged', dict(part=what)))
+                self.assertFalse([name for name in self.held(folder) if name.endswith('/Image')])
+
+    def test_a_mirrors_image_is_checked_against_githubs_hash(self):
+        """A mirror could hand over any installer that is whole by its own record."""
+        published = Release(OLD.version, b'published')
+        self.server.files['/old/installer.img'] = published.image
+        for listed, taken in (({'installer.img': sha(published.image)}, True), ({'installer.img': sha(OLD.image)}, False), ({}, True)):
+            with self.subTest(listed=listed), mock.patch.object(network, 'github_sums', lambda url: listed):
+                folder = self.tablet(directory=None)
+                tablet = self.open(folder)
+                if taken:
+                    tablet.fetch_env(None)
+                    self.assertEqual(tablet.environment, (published.directory, published.line))
+                else:
+                    with self.assertRaisesRegex(Refusal, r'not the released one \(SHA-256\)'):
+                        tablet.fetch_env(None)
+                    self.assertFalse([name for name in self.held(folder) if name.endswith('/Image')])
+
+    def test_the_hashes_of_a_release_come_from_github_before_any_mirror(self):
+        base = 'https://github.com/owner/repo/releases/download/v1/'
+        listing, api = base + 'PREBUILT-SHA256SUMS', 'https://api.github.com/repos/owner/repo/releases/tags/v1'
+        mirror = transfer.GITHUB_MIRRORS[0] + '/' + listing
+        of = lambda digit: (digit * 64 + '  installer.img\n').encode()   # noqa: E731
+        digests = json.dumps(dict(assets=[dict(name='installer.img', digest='sha256:' + '2' * 64), dict(name='old', digest=None)])).encode()
+        for answers, github, any_ in (({listing: of('1'), api: digests, mirror: of('3')}, '1', '1'), ({api: digests, mirror: of('3')}, '2', '2'),
+                                      ({api: b'{"message": "rate limit"}', mirror: of('3')}, None, '3'), ({}, None, None)):
+            def opened(url, idx, timeout, headers=None, follow_redirects=True):
+                if url not in answers:
+                    raise OSError('unreachable')
+                return io.BytesIO(answers[url])
+            with self.subTest(answers=sorted(answers)), mock.patch.object(network, '_open_candidate', opened), \
+                    mock.patch.dict(transfer._STICKY_MIRRORS, {('https://github.com/', transfer._proxy_signature()): transfer.GITHUB_MIRRORS[0]}):
+                want = lambda digit: {'installer.img': digit * 64} if digit else {}   # noqa: E731
+                self.assertEqual((network.github_sums(base + 'installer.img'), network.release_sums(base)), (want(github), want(any_)))
+
+    def test_the_published_build_is_known_from_its_first_page(self):
+        self.assertEqual(network.released_initramfs(self.base + '/old/installer.img'), sha(OLD.files['initramfs.img']))
+        self.server.files['/page/installer.img'] = b'<html>piano.initrd_sha256=' + b'a' * 64
+        for url in (self.base + '/page/installer.img', self.base + '/none/installer.img', '/a/file', ''):
+            self.assertIsNone(network.released_initramfs(url))
+
+    def test_an_image_taken_up_from_another_ones_part_is_fetched_whole(self):
+        folder = self.tablet(directory=None)
+        (folder / 'esp' / environment.DIR / 'installer.img.part').write_bytes(NEW.image[:BOOT_BYTES - 5000])
+        tablet = self.open(folder)
+        tablet.fetch_env(None)
+        self.assertEqual(tablet.environment, (OLD.directory, OLD.line))
+        self.assertEqual([first for name, first in self.server.asked if name == '/old/installer.img'][:2], [BOOT_BYTES - 5000, 0])
 
     def test_without_room_the_one_there_stays(self):
         for enough in (0, 1):   # for nothing, and for the download but not for what is in it

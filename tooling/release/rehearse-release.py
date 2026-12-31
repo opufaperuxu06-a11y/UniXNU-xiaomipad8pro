@@ -8,8 +8,8 @@ historical pitfall checks grouped into gates G1..G7.
 
 Part B unpacks /opt/piano/src/tooling/installer and /bin/piano-self-image from DIST_DIR/installer.img (and
 PREV_DIST_DIR/installer.img for 2-pass OTA rehearsal) and executes those exact unpacked scripts in isolated
-virtual-tablet subprocesses backed by a local HTTP server across 7 end-to-end flashing, upgrade, minor-OTA
-firmware, slot-recovery and zero-proxy Mainland China network fault scenarios.
+virtual-tablet subprocesses backed by a local HTTP server across 10 end-to-end flashing, upgrade, minor-OTA
+firmware, slot-recovery, every-HyperOS, other-build and zero-proxy Mainland China network fault scenarios.
 """
 import argparse
 from contextlib import contextmanager
@@ -1421,7 +1421,12 @@ class _VirtualSystem:
 def _worker_run(spec):
     """Execute a virtual-tablet scenario inside the isolated child process using unpacked installer.img code."""
     from unittest import mock
-    import disks
+    runtime_root = Path(spec['runtime_root'])
+    # The fixtures put this checkout's installer first in sys.path. A release before slots.py (1.0.0, the state an upgrade starts from)
+    # needs it; of a later one the packed modules are imported before the fixtures, and are the ones that run.
+    packed = (runtime_root / 'opt/piano/src/tooling/installer/slots.py').is_file()
+    if not packed:
+        import disks
     import assembly
     import environment
     import identity
@@ -1437,7 +1442,15 @@ def _worker_run(spec):
     import transfer
     from tooling.persist.volumes.installation import Window
 
-    runtime_root = Path(spec['runtime_root'])
+    if packed:
+        path = list(sys.path)
+        import disks
+        import tablet_files  # noqa: F401
+        import test_slots  # noqa: F401
+        sys.path[:] = path
+        for module in (assembly, slots, stock_firmware, tablet, transfer):
+            assert Path(module.__file__).resolve().is_relative_to(runtime_root.resolve()), f'{module.__file__} is not the packed one'
+
     tablet_root = Path(spec['tablet_root'])
     mock_port = int(spec['mock_port'])
     zero_proxy_fault = bool(spec.get('zero_proxy_fault', False))
@@ -1461,6 +1474,12 @@ def _worker_run(spec):
     cmdline = spec['cmdline'].strip()
     (tablet_root / 'proc/cmdline').write_text(cmdline + '\n')
     (tablet_root / 'run/piano/abl-cmdline').write_text(cmdline + '\n')
+    if spec.get('other_build'):
+        # This environment is another build of its version than the release has, made with other archives (feedback f1a92d08).
+        for rel in ('proc/cmdline', 'run/piano/abl-cmdline'):
+            (tablet_root / rel).write_text(re.sub(r'(piano[.]initrd_sha256=)[0-9a-f]{64}', r'\g<1>' + '9' * 64, cmdline) + '\n')
+        own_sums = tablet_root / 'opt/piano/prebuilt.sha256'
+        own_sums.write_text(re.sub(r'(?m)^[0-9a-f]{64}', '9' * 64, own_sums.read_text()))
 
     tablet.RELEASE = tablet_root / 'opt/piano/release.json'
     assembly.SUMS = tablet_root / 'opt/piano/prebuilt.sha256'
@@ -1655,6 +1674,7 @@ def _worker_run(spec):
                 node = block / f'sda{part["number"]}'
                 node.mkdir(parents=True)
                 (node / 'uevent').write_text(f'DEVNAME=sda{part["number"]}\nPARTN={part["number"]}\nPARTNAME={name}\n')
+                (node / 'start').write_text(f'{part["first"] * 8}\n')
                 (node / 'size').write_text(f'{(part["last"] - part["first"] + 1) * 8}\n')
                 store = self.data(name)
                 if name in (
@@ -1857,7 +1877,10 @@ def _worker_run(spec):
     def real_download_and_boot_tree(release, record, before=()):
         cache = release.out / 'prebuilt-cache'
         prog = transfer.started(release.progress, (), release.source, release.names, release.archive_sizes)
-        transfer.prebuilt(release.source, release.sums, cache, release.names, prog, release.status)
+        if hasattr(assembly, 'archives'):
+            assembly.archives(release, cache, prog, release.status)
+        else:
+            transfer.prebuilt(release.source, release.sums, cache, release.names, prog, release.status)
         output = release.out / 'build'
         work = release.out / 'work'
         shutil.rmtree(output, ignore_errors=True)
@@ -1941,6 +1964,7 @@ def _worker_run(spec):
         assemble=sim_assemble,
         update=sim_update,
         preflight=lambda: None,
+        check_firmware=lambda shell: None,   # the simulated Android has no GPU files; test_builds.py has them
         store_window=lambda first, pages, part: VirtualStoreWindow(part.name, (first - part.first) * PAGE, pages, first),
     )
 
@@ -2083,14 +2107,11 @@ def _worker_run(spec):
             len(fsm_ota), sha256_bytes(fsm_ota)
         )
 
-        # Corrupt non-ELF vpu35_4v.mbn must still be rejected
+        # A corrupt non-ELF vpu35_4v.mbn is not taken: the installation goes on without hardware video decoding
         (vt.root / 'stock_fs/odm_a/firmware/vpu35_4v.mbn').write_bytes(b'CORRUPT-NON-ELF-VPU' * 16)
         rejected_corrupt = False
         with stock_firmware.stock(shell) as reader:
-            try:
-                stock_firmware.collect(reader, dict(known), ['PianoVideo/vpu35_4v.mbn'])
-            except ValueError:
-                rejected_corrupt = True
+            rejected_corrupt = stock_firmware.collect(reader, dict(known), ['PianoVideo/vpu35_4v.mbn']) == {}
         assert rejected_corrupt, 'corrupt non-ELF vpu35_4v.mbn was not rejected'
         (vt.root / 'stock_fs/odm_a/firmware/vpu35_4v.mbn').write_bytes(vpu_ota)
 
@@ -2131,6 +2152,12 @@ def _worker_run(spec):
             vt.sysfs()
         saved_v100 = json.loads((vt.data('esp') / tablet.STATE).read_text())
         assert 'erase:userdata' in saved_v100['completed']
+
+        # Feedback 46f8f264: the packed slots.py finds a stock HyperOS 4 without a pending update in slot A.
+        stock_images = vt.root / 'stock-hyperos4'
+        stock_images.mkdir()
+        found = slots.android(test_slots.write_images(stock_images, written='1', empty='b'), 'a')
+        assert found == 'a', f'slots.py reports android={found} on a stock HyperOS 4 without a pending update'
 
         by_label = vt.root / 'dev/disk/by-partlabel'
         (by_label / 'misc').write_bytes(bytes(32 << 10) + struct.pack('<BIBB', 2, 0x56740AB0, slots.MERGING, 0) + bytes(57))
@@ -2180,6 +2207,40 @@ def _worker_run(spec):
         spec['action'] = 'run_installer'
         spec['mode'] = 'install'
         spec['layout'] = 'android-macos'
+
+    if action == 'sim9_every_hyperos':
+        # The packed installer's complete device check on every official HyperOS there is data for, and on one that does not exist yet.
+        import hyperos_builds
+        builds = hyperos_builds.official()
+        later = 'a later HyperOS'
+        builds[later] = hyperos_builds.future(builds)
+        parts_dir, refused_builds = vt.root / 'dev/disk/by-partlabel', []
+        for number, (build, images) in enumerate(builds.items()):
+            for verification in (True, False):
+                hyperos_builds.write(parts_dir, build, images, vt.boot('vendor_boot_a'), verification, absent=('later_ext',))
+                try:
+                    with mock.patch.object(slots, 'LocalFastboot', VirtualFastboot):
+                        vt.slots = slots.report(shell)
+                    app_check = tablet.TabletInstaller('install', 'android-macos', 'zh_CN', shell, fb,
+                                                       work=vt.root / f'work-build-{number}-{int(verification)}', assembly=assembly_dict)
+                    app_check.connect()
+                    app_check.check_slot(True, False, esp={})
+                    tablet.plan(app_check.table, 'android-macos', {})
+                except (ValueError, RuntimeError, SystemExit) as exc:
+                    refused_builds.append(f'{build} (verification {"on" if verification else "off"}): {str(exc)[:160]}')
+        assert not refused_builds, 'a healthy tablet is refused: ' + '; '.join(refused_builds)
+        assert vt.log == [], f'the device check wrote to disk: {vt.log}'
+
+        # The later one's firmware: other contents than every known set, and nothing but the GPU's files where they were.
+        gpu = [r for r in stock_firmware.sets()[-1]['files'] if r['name'].startswith('gen80000_') and r.get('path')]
+        gpu_files = {r['path']: (b'\x7fELF' if r['name'].endswith('.mbn') else b'') + b'later firmware ' * 9 for r in gpu}
+
+        @contextmanager
+        def later_stock(_sh):
+            yield types.SimpleNamespace(read=lambda r: gpu_files.get(r['path']))
+        with mock.patch.object(assembly.stock_firmware, 'stock', later_stock):
+            assembly.check_firmware(shell)
+        spec['action'] = 'run_installer'   # and the whole installation on it
 
     if action == 'prepare_custom_4os':
         # Split windows_data -> windows_msr + windows_c + windows_winre, populate EFI/Microsoft & OS markers
@@ -3304,7 +3365,7 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
                             elif dest_rel in t_active and sha256_file(installed_p) != t_active[dest_rel]:
                                 problems.append(f'post-upgrade {dest_rel} SHA-256 mismatch against {cur_ver} manifest.tsv')
 
-                        # HARD-ASSERT 3: EFI/UniXNU/Update/healthy written, EFI/UniXNU/Update/<full_ver> & Cache deleted,
+                        # HARD-ASSERT 3: EFI/UniXNU/Update/healthy written, EFI/UniXNU/Update/<full_ver> & Cache (but uefi/) deleted,
                         # zero /Volumes/Shared created, and /sbin/fsck_msdos -n passes with 0 errors!
                         healthy_rb = t8_root / 'readback-healthy'
                         if subprocess.run(
@@ -3317,7 +3378,8 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
                             want_healthy = f'{full_ver} {want_stage_sha}'
                             if got_healthy != want_healthy:
                                 problems.append(f'EFI/UniXNU/Update/healthy is {got_healthy!r}, expected {want_healthy!r}')
-                        for gone_rel in (f'EFI/UniXNU/Update/{full_ver}', 'EFI/UniXNU/Cache'):
+                        for gone_rel in (f'EFI/UniXNU/Update/{full_ver}', 'EFI/UniXNU/Cache/CACHE-READY', 'EFI/UniXNU/Cache/apple',
+                                         'EFI/UniXNU/Cache/installer.img', 'EFI/UniXNU/Cache/piano-prebuilt-setup.tar.zst'):
                             if subprocess.run([str(host_fat_bin), 'exists', str(esp_raw_img), gone_rel]).returncode == 0:
                                 problems.append(f'raw FAT32 ESP still contains stale {gone_rel} after boot reconciliation')
                         if (mac_root / 'Volumes/Shared').exists():
@@ -3336,7 +3398,73 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
             elapsed_s=round(time.monotonic() - t0, 3),
         )
 
+    def sim9():
+        t0 = time.monotonic()
+        problems = []
+        t9_root = rel.temp_root / 'sim9-tablet'
+        t9_root.mkdir(parents=True)
+        with make_net() as net:
+            r9 = _run_sim_subprocess(runtime, dict(
+                runtime_root=str(runtime),
+                tablet_root=str(t9_root),
+                mock_port=net.port,
+                cmdline=cur_cmdline,
+                action='sim9_every_hyperos',
+                mode='install',
+                layout='android-macos',
+            ))
+        if not r9.get('ok'):
+            problems.append(f'Device check on every HyperOS build failed: {r9.get("error")}')
+        else:
+            if not r9.get('hooked_boot_a'):
+                problems.append('Sim9 install on a later HyperOS did not hook boot_a')
+            if (r9.get('macos_version') or {}).get('version') != cur_ver:
+                problems.append(f'Sim9 macOS version {(r9.get("macos_version") or {}).get("version")!r} != {cur_ver!r}')
+        return dict(
+            id='Sim9',
+            title='Every official HyperOS build and a later unknown one pass the device check and install',
+            ok=not problems,
+            problems=problems,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        )
+
+    def sim10():
+        t0 = time.monotonic()
+        problems = []
+        t10_root = rel.temp_root / 'sim10-tablet'
+        t10_root.mkdir(parents=True)
+        with make_net() as net:
+            r10 = _run_sim_subprocess(runtime, dict(
+                runtime_root=str(runtime),
+                tablet_root=str(t10_root),
+                mock_port=net.port,
+                cmdline=cur_cmdline,
+                other_build=True,
+                action='run_installer',
+                mode='install',
+                layout='android-macos',
+                verify_zero_redownload=True,
+            ))
+        if not r10.get('ok'):
+            problems.append(f'install from another build of {cur_ver} failed: {r10.get("error")}')
+        else:
+            if not r10.get('hooked_boot_a'):
+                problems.append('Sim10 did not hook boot_a')
+            want_maint = f'EFI/UniXNU/Installer/{cur_ver}-{cur_sha8}'
+            if r10.get('maint_dir') != want_maint:
+                problems.append(f'Sim10 ESP environment {r10.get("maint_dir")!r} is not the published {want_maint!r}')
+            if r10.get('second_fetch_bytes') != 0:
+                problems.append(f'Sim10 downloaded the environment again: {r10.get("second_fetch_bytes")} B')
+        return dict(
+            id='Sim10',
+            title='The running installer is another build of its version than the published one',
+            ok=not problems,
+            problems=problems,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        )
+
     with ThreadPoolExecutor(8) as pool:
+        f10 = pool.submit(sim10)
         f1 = pool.submit(sim1)
         f2 = pool.submit(sim2)
         f3 = pool.submit(sim3)
@@ -3345,14 +3473,15 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
         f6 = pool.submit(sim6)
         f7 = pool.submit(sim7)
         f8 = pool.submit(sim8)
+        f9 = pool.submit(sim9)
         s6_res, zero_proxy_gaps = f6.result()
-        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result(), f8.result()]
+        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result(), f8.result(), f9.result(), f10.result()]
 
     return results, zero_proxy_gaps
 
 
 def rehearse(dist_dir, prev_dist_dir=None, kc_path=None, strict_zero_proxy=False, bundles_dir=None):
-    """Run Part A (7 gates / 12 pitfall checks) and Part B (8 virtual tablet simulations) and return report dict."""
+    """Run Part A (7 gates / 12 pitfall checks) and Part B (10 virtual tablet simulations) and return report dict."""
     from concurrent.futures import ThreadPoolExecutor
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='piano-rehearse-') as tmp:

@@ -12,6 +12,8 @@ from unittest import mock
 
 from tablet_files import Case, Fastboot, Release, Shell, tablet
 import account_recipe
+import boot_slot
+import disks
 from layout import LAYOUT_SYSTEMS, LEAST_GIB, shares
 import setup_server as setup
 
@@ -38,7 +40,7 @@ class Protocol(Case):
         'error': {'step': str, 'detail': str, 'log': (str, NONE), 'can_reboot_android': bool},
     }
     DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, NONE), 'charging': bool, 'systems': list}
-    DATA = {'android_data', 'android_system', 'macos_data', 'windows_data', 'linux_data', 'shared_data', 'all'}
+    DATA = {'android_data', 'android_system', 'macos_data', 'windows_data', 'linux_data', 'shared_data', 'other_partitions', 'all'}
     STEPS = {'check', 'partition', 'download', 'assemble', 'boot'}
     MODES = {'update', 'reinstall-macos', 'install', 'restore-android', 'update-installer'}
 
@@ -301,6 +303,33 @@ class Protocol(Case):
         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
         self.assertIn('piano-net', error['detail'])
 
+    def test_a_refusal_is_in_the_log_by_the_name_of_its_check(self):
+        t = self.tablet()
+        disks.Gpt(t.disk).sgdisk('--change-name=20:my metadata')
+        t.table = None
+        server, sent = self.server(t)
+        error = self.check(sent[-1])
+        self.assertEqual((error['screen'], error['step']), ('error', 'check'))
+        self.assertIn('未写入任何数据', error['detail'])
+        self.assertIn('nothing was written', error['detail'])
+        self.assertIn('CHECK stop protected-partition step=check number=20 name=my_metadata first=36352 last=52735', server.log.text())
+
+    def test_another_tools_partitions_are_named_before_a_clean_installation_erases_them(self):
+        t = self.tablet()
+        gpt, data = disks.Gpt(t.disk), t.parts['userdata']
+        gpt.sgdisk('--delete=34', f'--new=34:{data["first"]}:{data["first"] + (32 << 18) - 1}', f'--typecode=34:{data["kind"]}',
+                   '--change-name=34:userdata', f'--new=36:{data["first"] + (40 << 18)}:{data["last"]}', '--change-name=36:Basic data partition')
+        t.table = None
+        t.sysfs()
+        server, sent = self.server(t)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='android-macos', region='en_GB'),
+                 dict(action='default_account'))
+        self.assertEqual(self.check(sent[-1])['erase'], ['android_data', 'other_partitions'])
+        self.act(server, dict(action='confirm'))
+        self.assertEqual(self.check(sent[-1])['screen'], 'done')
+        self.assertIn('CHECK note partition-unknown number=36 name=Basic_data_partition', str(print.mock_calls))   # Case has print
+
     def test_an_error_shows_the_step_and_retry_carries_on(self):
         t = self.tablet()
         release = Release(t)
@@ -362,6 +391,24 @@ class Protocol(Case):
         self.assertEqual(done, dict(screen='done', mode='restore-android', reboot_in=0, reserved=[], note='slot-b'))
         self.act(server2, dict(action='reboot'))
         self.assertEqual(reboots, ['reboot-bootloader'])
+
+    def test_the_last_screen_says_when_slot_a_may_not_start_and_restarts_into_fastboot(self):
+        for report, note, reboot in ((boot_slot.NOT_ACTIVE, 'inactive', 'reboot-bootloader'), (boot_slot.WARNING, 'unmarked', 'reboot')):
+            with self.subTest(note):
+                reboots = []
+                server, sent = self.server(self.installed('android-macos'), reboot=reboots.append)
+                server.online = lambda: True
+                simple = Shell.simple
+
+                def fails(shell, words):
+                    return report.format('No space left on device') if words[0] == 'python3' else simple(shell, words)
+                with mock.patch.object(Shell, 'simple', fails):
+                    self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos', region='en_GB'),
+                             dict(action='default_account'), dict(action='confirm'))
+                done = self.check(sent[-1])
+                self.assertEqual((done['screen'], done['note'], done['reboot_in']), ('done', note, 0))
+                self.act(server, dict(action='reboot'))
+                self.assertEqual(reboots, [reboot])
 
     def test_the_network_can_be_changed_before_a_check(self):
         t = self.installed()
@@ -692,8 +739,8 @@ class Protocol(Case):
             with mock.patch.dict(os.environ), mock.patch('socket.create_connection'):
                 self.act(server, dict(action='wifi_connect', ssid='home', psk='right', proxy='192.0.2.10:7890'))
                 self.assertTrue(done.wait(5))
-                for _ in range(200):
-                    if server.checking is None:
+                for _ in range(200):   # its answer comes after DONE, and server.checking says nothing here
+                    if self.check(sent[-1])['screen'] == 'confirm':
                         break
                     time.sleep(0.01)
             self.assertEqual(attempts, ['', 'http://192.0.2.10:7890'])
@@ -785,20 +832,28 @@ class Protocol(Case):
         esp_root = t.data('esp')
         (esp_root / 'EFI/UniXNU/Cache').mkdir(parents=True, exist_ok=True)
         (esp_root / 'EFI/UniXNU/Cache/piano-prebuilt-kernel.tar.zst').write_bytes(b'staged-cache-to-delete')
+        cache = esp_root / 'EFI/UniXNU/Cache'
+        for rel in ('uefi/' + 'a' * 64, 'apple/26C91/KernelCache'):
+            (cache / rel).parent.mkdir(parents=True, exist_ok=True)
+            (cache / rel).write_bytes(b'staged')
         auto_path = esp_root / 'EFI/UniXNU/Installer/work/auto-update.json'
         auto_path.parent.mkdir(parents=True, exist_ok=True)
         auto_path.write_text(json.dumps({
             'mode': 'update',
             'version': '1.2.0',
+            'manifest_sha256': '1' * 64,
             'source': 'macos-stage',
         }))
+        # The environment that runs is another build of 1.2.0 than the staged one: the update goes on.
+        (t.root / 'opt/piano').mkdir(parents=True, exist_ok=True)
+        (t.root / 'opt/piano/prebuilt.sha256').write_text('2' * 64 + '  prebuilt-manifest.json\n')
 
         release = Release(t, version='1.2.0')
         mod = release.module()
         mod['offline_ready'] = lambda mode, **kw: True
 
         # Start Server: it must consume & delete auto-update.json immediately, skip welcome/wifi/confirm,
-        # run update straight to done, and delete EFI/UniXNU/Cache on completion!
+        # run update straight to done, and delete EFI/UniXNU/Cache but for uefi/ on completion!
         t.reset()
         shell = Shell(t)
         sent = []
@@ -819,8 +874,10 @@ class Protocol(Case):
 
         screens = collapse([self.check(line)['screen'] for line in sent])
         self.assertEqual(screens, ['progress', 'done'])
+        self.assertIn('CHECK note auto-update-other-build', server.log.text())
         self.assertFalse(auto_path.exists(), 'auto-update.json must be deleted on first consumption')
-        self.assertFalse((esp_root / 'EFI/UniXNU/Cache').exists(), 'EFI/UniXNU/Cache must be deleted after update')
+        self.assertEqual([p.relative_to(cache).as_posix() for p in sorted(cache.rglob('*'))], ['uefi', 'uefi/' + 'a' * 64],
+                         'EFI/UniXNU/Cache must be deleted after update, but for the UEFI modules')
 
     def test_v100_legacy_shared_partition_direct_upgrade_to_v120_bridges_both_esp_and_shared(self):
         # Simulate a v1.0.0 installed tablet that carries legacy 4 GiB empty shared_data on GPT:
@@ -847,6 +904,160 @@ class Protocol(Case):
         shared_files = t.files('shared_data')
         self.assertIn('EFI/UniXNU/Update/state.json', esp_files)
         self.assertIn('piano-update/state.json', shared_files)
+
+    def test_issue26_vab_updating_shows_slots_in_log_tail_and_one_tap_reboot_android_is_read_only(self):
+        # 1) Untouched stock tablet RAM-booted with Virtual-A/B background merge (active=a, android=updating, vab=merging:src_b):
+        #    shows tailored guidance without --set-active=b, prints SLOTS diagnostic line in log_tail, enables one-tap
+        #    can_reboot_android=True, and reboot_android runs plain reboot with zero disk/SDAM changes!
+        from tablet_files import slots_line
+        t = self.tablet()
+        t.slots = slots_line(t.triplet['vendor_boot_a'], active='a', android='updating', vab='merging:src_b', whole='a:0,b:0')
+        reboots = []
+        server, sent = self.server(t, reboot=reboots.append)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='android-macos'),
+                 dict(action='default_account'))
+        t.changes = 0
+        self.act(server, dict(action='confirm'))
+        error = self.check(sent[-1])
+        self.assertEqual((error['screen'], error['step'], error['can_reboot_android']), ('error', 'check', True))
+        self.assertIn('重启到澎湃 OS', error['detail'])
+        self.assertNotIn('--set-active=b', error['detail'])
+        self.assertIn('vab=merging:src_b whole=a:0,b:0', error['log_tail'])
+        self.assertEqual((t.changes, t.log), (0, []))
+        self.act(server, dict(action='reboot_android'))
+        self.assertEqual(reboots, ['reboot'])
+        self.assertEqual((t.changes, t.log), (0, []))
+
+        # 2) Installed dual-boot tablet tapping reboot_android arms once-android via bootflag.sh and reboots!
+        t_inst = self.installed('android-macos')
+        t_inst.power(18, False)
+        reboots.clear()
+        server2, sent2 = self.server(t_inst, reboot=reboots.append)
+        t_inst.log.clear()
+        t_inst.changes = 0
+        self.act(server2, dict(action='reboot_android'))
+        self.assertEqual(reboots, ['reboot'])
+        self.assertEqual(t_inst.log, [('next-boot', 'android')])
+        self.assertFalse(server2.probe.channel.writable)
+
+        # 3) Pending OTA from slot A targeting slot B (active=b, vab=snapshotted:src_a): startup check fails read-only with
+        #    SLOTS diagnostic in log_tail, explains fastboot --set-active=a && fastboot reboot, and suppresses reboot_android
+        #    so user does not accidentally commit slot B!
+        t_pend = self.tablet()
+        t_pend.active_slot = 'b'
+        t_pend.slots = slots_line(
+            t_pend.triplet['vendor_boot_a'], active='b', android='updating', vab='snapshotted:src_a', whole='a:1,b:0'
+        )
+        server3, sent3 = self.server(t_pend, reboot=reboots.append)
+        err3 = self.check(sent3[-1])
+        self.assertEqual((err3['screen'], err3['step'], err3['can_reboot_android']), ('error', 'check', False))
+        self.assertIn('fastboot --set-active=a && fastboot reboot', err3['detail'])
+        self.assertIn('vab=snapshotted:src_a whole=a:1,b:0', err3['log_tail'])
+
+        # 4) Untouched stock tablet already running on active slot B (active=b, android=b, vab=none, boot_b has Android):
+        #    can_reboot_android=True so user can one-tap reboot back into HyperOS on slot B to flash full ROM locally!
+        t_b = self.tablet()
+        t_b.active_slot = 'b'
+        (t_b.root / 'dev/disk/by-partlabel/boot_b').write_bytes(t_b.triplet['boot_a'])
+        t_b.slots = slots_line(t_b.triplet['vendor_boot_a'], active='b', android='b', vab='none', whole='a:0,b:1')
+        reboots.clear()
+        server4, sent4 = self.server(t_b, reboot=reboots.append)
+        err4 = self.check(sent4[-1])
+        self.assertEqual((err4['screen'], err4['step'], err4['can_reboot_android']), ('error', 'check', True))
+        t_b.changes = 0
+        self.act(server4, dict(action='reboot_android'))
+        self.assertEqual(reboots, ['reboot'])
+        self.assertEqual((t_b.changes, t_b.log), (0, []))
+
+    def test_reboot_android_arms_the_flag_unless_boot_a_is_whole_and_has_no_selector(self):
+        for name, change, armed in (
+                ('hooked', lambda data, stock: data, True),
+                ('hooked, repacked without a valid AVB footer',
+                 lambda data, stock: data.replace(b' |', b' |rooted ', 1)[:len(data) - 8] + data[-8:], True),
+                ('stock boot flashed back', lambda data, stock: stock, False)):
+            with self.subTest(name):
+                t = self.installed('android-macos')
+                boot = change(t.boot(), t.triplet['boot_a'])
+                self.assertEqual(len(boot), len(t.boot()))
+                (t.root / 'dev/disk/by-partlabel/boot_a').write_bytes(boot)
+                reboots = []
+                server, _ = self.server(t, reboot=reboots.append)
+                self.assertTrue(server.can_reboot_android())
+                t.log.clear()
+                self.act(server, dict(action='reboot_android'))
+                self.assertEqual((t.log, reboots), ([('next-boot', 'android')] if armed else [], ['reboot']))
+
+    def test_slot_messages_name_the_reboot_button_only_when_it_is_shown(self):
+        from tablet_files import slots_line
+        both = {}
+        for system in ('stock', 'no-kernel', 'macos', 'android-macos'):
+            t = self.installed(system) if system.endswith('macos') else self.tablet()
+            labels = t.root / 'dev/disk/by-partlabel'
+            stock = t.triplet['boot_a']
+            if system == 'no-kernel':
+                (labels / 'boot_a').write_bytes((b'ANDROID!' + bytes(56) + b'piano.installer=1').ljust(len(stock), b'\0'))
+            else:
+                (labels / 'boot_b').write_bytes(stock)
+            for active, android, vab in (
+                    ('a', 'updating', 'merging:src_b'), ('a', 'updating', 'snapshotted:src_b'), ('a', 'updating', 'none'),
+                    ('b', 'b', 'none'), ('b', 'unknown', 'none'), ('b', 'a', 'none'), ('b', 'a', 'cancelled:src_a'),
+                    ('b', 'updating', 'merging:src_a'), ('b', 'unknown', 'merging:src_a'), ('b', 'updating', 'none'),
+                    ('b', 'updating', 'snapshotted:src_a')):
+                with self.subTest(system=system, active=active, android=android, vab=vab):
+                    t.active_slot = active
+                    t.slots = slots_line(t.triplet['vendor_boot_a'], active=active, android=android, vab=vab)
+                    server, sent = self.server(t)
+                    server.online = lambda: True
+                    if active == 'a':
+                        if system == 'no-kernel':   # another Android kernel is what makes the layout with Android a choice
+                            (labels / 'boot_b').write_bytes(stock)
+                        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='android-macos'),
+                                 dict(action='default_account'), dict(action='confirm'))
+                    elif system == 'no-kernel':
+                        (labels / 'boot_b').write_bytes((labels / 'boot_a').read_bytes())
+                        server, sent = self.server(t)
+                    error = self.check(sent[-1])
+                    self.assertEqual((error['screen'], error['step']), ('error', 'check'))
+                    zh, en = error['detail'].split(' / ')
+                    shown = error['can_reboot_android']
+                    self.assertEqual(('重启到澎湃 OS' in zh, 'Reboot to Android' in en), (shown, shown))
+                    self.assertFalse('{' in error['detail'] or len(server.problem_detail) > setup.MAX_ERROR_DETAIL)
+                    self.assertIn('nothing written', en)
+                    if vab.startswith('merging') or (active, android, vab) == ('b', 'updating', 'none'):
+                        self.assertNotIn('--set-active', error['detail'])
+                    if active == 'b':
+                        self.assertEqual(('位于 B 槽' in zh, 'is in slot B' in en), (android == 'b',) * 2)
+                        self.assertEqual(('位于 A 槽' in zh, 'is in slot A' in en), (android == 'a',) * 2)
+                    if not shown and '--set-active=a' not in zh.split('仅装')[0]:
+                        way = ('官方完整包', 'stock full ROM') if (system, active) == ('macos', 'a') else \
+                            (f'原厂 boot_{active}', f'stock boot_{active} image') if system == 'no-kernel' else \
+                            ('按电源键开机', 'turn the tablet on')
+                        self.assertTrue(way[0] in zh and way[1] in en, error['detail'])
+                    both[system, active, android, vab] = shown
+        self.assertEqual({key for key, shown in both.items() if shown}, {
+            *(('stock', 'a', 'updating', vab) for vab in ('merging:src_b', 'snapshotted:src_b', 'none')),
+            *(('android-macos', 'a', 'updating', vab) for vab in ('merging:src_b', 'snapshotted:src_b', 'none')),
+            ('stock', 'b', 'b', 'none'), ('stock', 'b', 'unknown', 'none'), ('stock', 'b', 'updating', 'none'),
+            ('stock', 'b', 'updating', 'merging:src_a'), ('stock', 'b', 'unknown', 'merging:src_a')})
+
+    def test_a_layout_that_does_not_fit_the_disk_is_left_out_of_the_choice(self):
+        t = self.tablet()
+        server, _ = self.server(t)
+        server.mode, server.probe = 'install', self.app(t, 'install', 'android-macos')
+        server.probe.connect()
+        self.addCleanup(server.probe.cleanup)
+        real, small = setup.plan, 'android-windows-linux-macos'
+
+        def plan(table, layout, sizes):
+            if layout == small:
+                raise ValueError('too little space')
+            return real(table, layout, sizes)
+        with mock.patch.object(setup, 'plan', plan):
+            offered = [option['id'] for option in server.layouts()['options']]
+        self.assertEqual(offered, [name for name in setup.LAYOUTS if name != small])
+        with mock.patch.object(setup, 'plan', side_effect=ValueError('too little space')), self.assertRaisesRegex(ValueError, 'too little'):
+            server.layouts()
 
 
 if __name__ == '__main__':

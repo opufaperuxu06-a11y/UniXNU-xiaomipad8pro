@@ -67,7 +67,8 @@ class Transactions(Case):
         esp_update = json.loads(esp[tablet.ESP_UPDATES + '/state.json'])
         self.assertEqual(esp_update['default']['version'], folder.rsplit('/v-', 1)[1])
         self.assertIn('piano-version=' + esp_update['default']['version'], menu['macos']['args'] + esp[f'{folder}/kernel.macho.adt'].decode('latin-1'))
-        self.assertFalse([name for name in esp if name.startswith(tablet.ESP_CACHE + '/')])
+        self.assertFalse([name for name in esp if name.startswith(tablet.ESP_CACHE + '/')
+                          and not name.startswith(tablet.ESP_CACHE + '/uefi/')])
         if 'shared_data' in t.parts:
             shared = json.loads(t.files('shared_data')['piano-update/state.json'])
             self.assertEqual(shared['default']['version'], esp_update['default']['version'])
@@ -507,7 +508,17 @@ class Transactions(Case):
         self.check(t, 'macos')
 
     def test_slot_b_and_updating_refuse_keep_android_before_any_write_and_allow_other_modes(self):
-        self.assertLessEqual(max(len(tablet.ON_B), len(tablet.UPDATING), len(tablet.UPDATING_AFTER_ERASE)), 300)
+        import setup_server
+        self.assertLessEqual(
+            max(len(msg.format(zh=zh.format(slot='b'), en=en.format(slot='b'))) for msg in (
+                tablet.ON_B, tablet.UPDATING, tablet.UPDATING_SNAPSHOTTED_TO_A, tablet.UPDATING_AFTER_ERASE,
+                tablet.UPDATING_WITHOUT_ANDROID, tablet.ACTIVE_B, tablet.ACTIVE_B_UPDATING, tablet.ACTIVE_B_UNKNOWN,
+                tablet.ACTIVE_B_ANDROID_A, tablet.ACTIVE_B_SNAPSHOTTED_FROM_A,
+            ) for zh, en in tablet.WAYS_BACK.values()),
+            setup_server.MAX_ERROR_DETAIL,
+        )
+        self.assertNotIn('--set-active=b', tablet.UPDATING)
+        self.assertNotIn('--set-active=b', tablet.UPDATING_SNAPSHOTTED_TO_A)
         for slot, reason in (('b', 'Android is in slot B'), ('updating', 'has not finished a system update'), ('unknown', None)):
             for mode, chosen in (('install', 'android-macos'), ('install', 'android-windows-macos'),
                                  ('install', 'android-linux-macos'), ('install', 'macos'), ('install', 'linux-macos'),
@@ -526,6 +537,31 @@ class Transactions(Case):
                     else:
                         app.run()
                         self.check(t, chosen or 'android-macos', '0.3.0' if mode == 'update' else '0.2.0')
+
+    def test_only_misc_refuses_a_dual_boot_not_partitions_that_fit_no_slot(self):
+        """Feedback 46f8f264 and issue #26: stock HyperOS 4 without a pending update, from slots.py's report to the installation."""
+        import test_slots
+        slots = tablet.slots
+        foreign = dict.fromkeys(test_slots.PARTITIONS, '1') | {'system': 'mine'}
+        for written, misc, found, refused in (
+                ('1', (slots.NONE, 0), 'android=a ', None),
+                (foreign, (slots.NONE, 0), 'android=unknown ', None),
+                (foreign, (slots.MERGING, 1), 'android=updating ', 'has not finished a system update on userdata'),
+                (foreign, (slots.SNAPSHOTTED, 1), 'android=updating ', 'has not finished a system update targeting slot A')):
+            with self.subTest(found=found, misc=misc):
+                t = self.tablet()
+                test_slots.write_images(t.root / 'dev/disk/by-partlabel', written=written, misc=misc, empty='b')
+                t.slots = slots.report(tablet_files.Shell(t))
+                self.assertIn(found, t.slots)
+                t.changes, t.log, before = 0, [], t.parts
+                app = self.app(t, 'install', 'android-macos')
+                if refused:
+                    with self.assertRaisesRegex(ValueError, refused):
+                        app.run()
+                    self.assertEqual((t.changes, t.log, t.parts, t.data('userdata').read_bytes()), (0, [], before, b'photos'))
+                else:
+                    app.run()
+                    self.check(t, 'android-macos')
 
     def test_interrupted_v100_install_with_updating_misc_recovers_when_slot_a_whole_and_explains_when_unmerged(self):
         import test_slots
@@ -594,7 +630,7 @@ class Transactions(Case):
         t.slots = tablet_files.slots_line(t.triplet['vendor_boot_a'], android='b')
         t.log.clear()
         self.app(t, 'restore-android').run()
-        self.assertEqual(t.log, [('table',), ('erase', 'userdata'), ('erase', 'metadata')])
+        self.assertEqual(t.log, [('table',), ('erase', 'userdata'), ('erase', 'metadata'), ('next-boot', 'reset')])
         self.assertEqual(t.boot('boot_a'), hooked_boot)
         self.assertEqual({n: (p['number'], p['first'], p['last'], p['kind']) for n, p in t.parts.items()}, stock_parts)
 
@@ -856,6 +892,49 @@ class Transactions(Case):
         self.assertNotIn('shared_data', t_large.parts)
         self.assertEqual(t_large.parts['linux_rootfs']['last'], large_gpt['shared_data']['last'])
         self.assertTrue(any(entry[0] == 'resize2fs' for entry in t_large.log))
+
+    def test_vab_slot_guidance_never_advises_slot_b_during_slot_a_merge_and_handles_pending_b_snapshot(self):
+        # 1) Issue #26: active=a, vab=merging:src_b -> tells user to reboot to HyperOS and wait 3-5 min; never --set-active=b!
+        t_merge = self.tablet()
+        t_merge.slots = tablet_files.slots_line(
+            t_merge.triplet['vendor_boot_a'], active='a', android='updating', vab='merging:src_b', whole='a:0,b:0'
+        )
+        with self.assertRaises(ValueError) as ctx_merge:
+            self.app(t_merge, 'install', 'android-macos').run()
+        self.assertIn('重启到澎湃 OS', str(ctx_merge.exception))
+        self.assertIn('3–5 分钟', str(ctx_merge.exception))
+        self.assertNotIn('--set-active=b', str(ctx_merge.exception))
+        self.assertEqual((t_merge.changes, t_merge.log), (0, []))
+
+        # 2) active=a, vab=snapshotted:src_b -> tells user to boot HyperOS (slot A) to complete merge; never --set-active=b!
+        t_snap_a = self.tablet()
+        t_snap_a.slots = tablet_files.slots_line(
+            t_snap_a.triplet['vendor_boot_a'], active='a', android='updating', vab='snapshotted:src_b', whole='a:0,b:1'
+        )
+        with self.assertRaises(ValueError) as ctx_snap_a:
+            self.app(t_snap_a, 'install', 'android-macos').run()
+        self.assertIn('尚未首次进入 A 槽完成合并', str(ctx_snap_a.exception))
+        self.assertNotIn('--set-active=b', str(ctx_snap_a.exception))
+        self.assertEqual((t_snap_a.changes, t_snap_a.log), (0, []))
+
+        # 3) active=b, vab=snapshotted:src_a -> pending OTA switched active slot to B; explains --set-active=a drops B snapshot!
+        t_snap_b = self.tablet()
+        t_snap_b.active_slot = 'b'
+        t_snap_b.slots = tablet_files.slots_line(
+            t_snap_b.triplet['vendor_boot_a'], active='b', android='updating', vab='snapshotted:src_a', whole='a:1,b:0'
+        )
+        with self.assertRaises(ValueError) as ctx_snap_b:
+            self.app(t_snap_b, 'install', 'android-macos').run()
+        self.assertIn('fastboot --set-active=a && fastboot reboot', str(ctx_snap_b.exception))
+        self.assertIn('自动取消未启动的 B 槽快照', str(ctx_snap_b.exception))
+        self.assertEqual((t_snap_b.changes, t_snap_b.log), (0, []))
+        # Without a whole slot A nobody is sent there.
+        for whole in ('a:0,b:1', 'a:-,b:-'):
+            t_snap_b.slots = tablet_files.slots_line(
+                t_snap_b.triplet['vendor_boot_a'], active='b', android='updating', vab='snapshotted:src_a', whole=whole)
+            with self.assertRaisesRegex(ValueError, 'do not switch slots yet') as ctx_not_whole:
+                self.app(t_snap_b, 'install', 'android-macos').run()
+            self.assertNotIn('--set-active', str(ctx_not_whole.exception))
 
 
 if __name__ == '__main__':

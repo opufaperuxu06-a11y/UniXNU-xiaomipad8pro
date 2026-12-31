@@ -25,10 +25,12 @@ import tarfile
 import threading
 
 from board import REPO
+from layout import note
 import adopted
 import device_tree
 import macos_release
 import menu_config
+import network
 import release_files
 import stock_firmware
 import transfer
@@ -248,8 +250,8 @@ def published(release, cache, rows, progress=None):
     tablet_data = {}
     if tablet_wanted:
         with stock_firmware.stock(release.shell) as reader:
-            known = stock_firmware.installed_set(reader)
-            tablet_data = stock_firmware.collect(reader, known, tablet_wanted)
+            # The boot menu's touch firmware: uefi_recipe.rebuild() takes another one than the recipe's, or none.
+            tablet_data = {name: stock_firmware.find(reader, name) for name in tablet_wanted}
     unique_remote = {}
     for row in rows:
         if not row[0].startswith(tablet_prefix):
@@ -276,10 +278,7 @@ def published(release, cache, rows, progress=None):
     result = []
     for url, digest, size in rows:
         if url.startswith(tablet_prefix):
-            data = tablet_data[url.removeprefix(tablet_prefix)]
-            if len(data) != size or userland_seed.digest(data) != digest:
-                raise ValueError(f'{url} does not match the UEFI recipe')
-            result.append(data)
+            result.append(tablet_data.get(url.removeprefix(tablet_prefix)))
         else:
             result.append((cache / digest).read_bytes())
     return result
@@ -297,6 +296,32 @@ def unpacked(release, cache, work):
     release.status('uefi')
     release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
     return output
+
+
+def check_firmware(shell):
+    """Android's files that macOS has no picture without, looked for before anything is written."""
+    board = tool('tooling/build/board.py')
+    names = [row['file'] for group in board['GROUPS'].values() for row in group.get('firmware', [])
+             if Path(row['file']).name not in stock_firmware.OPTIONAL]
+    with stock_firmware.stock(shell) as reader:
+        stock_firmware.collect(reader, stock_firmware.installed_set(reader), names)
+
+
+def archives(release, cache, fetched, status=None):
+    """The release's prebuilt archives in CACHE, by this environment's list. When its page has another build of them, which that list turns
+    away, all of them go by the page's list instead: one build's kernel, kexts and setup belong together."""
+    try:
+        return transfer.prebuilt(release.source, release.sums, cache, release.names, fetched, status)
+    except ValueError:
+        want, listed = parse_sha256sums(Path(release.sums).read_text()), network.release_sums(f'{release.source}/')
+        other = [name for name in release.names if listed.get(name) != want.get(name)]
+        if not other or not all(name in listed for name in release.names):
+            raise
+        note('archives-other-build', files='+'.join(other))
+        release.sums = release.out / 'release-sums'
+        release.sums.parent.mkdir(parents=True, exist_ok=True)
+        release.sums.write_text(''.join(f'{listed[name]}  {name}\n' for name in release.names))
+        return transfer.prebuilt(release.source, release.sums, cache, release.names, fetched, status)
 
 
 def link_collection(link, output, inputs, board, env, status):
@@ -335,7 +360,7 @@ def collection(output, kernelcache, reader, known, status):
     board = support['board']()
     names = [row['file'] for group in board['GROUPS'].values() for row in group.get('firmware', [])]
     status('firmware')
-    firmware = stock_firmware.collect(reader, known, names)
+    firmware = {**dict.fromkeys(names, stock_firmware.ABSENT), **stock_firmware.collect(reader, known, names)}
     for count, (name, data) in enumerate(firmware.items(), 1):
         path = inputs / 'firmware' / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -490,7 +515,7 @@ class Making:
         release = self.release
         fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names, release.archive_sizes)
         cache = directory / 'prebuilt'
-        transfer.prebuilt(release.source, release.sums, cache, release.names, fetched, release.status)
+        archives(release, cache, fetched, release.status)
         prefetch_uefi(release, cache, fetched)
         images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror, release.status)
 
@@ -619,7 +644,7 @@ def update(esp, installed, downloads, release):
         if system:   # first: nothing else is of use when it is another macOS
             apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
             system.trust(apple, ())
-        transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
+        archives(release, cache, fetched)
         prefetch_uefi(release, cache, fetched)
         release.status('apple')
         archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)

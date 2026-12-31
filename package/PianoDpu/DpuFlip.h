@@ -402,6 +402,7 @@ struct Latch {
   bool ok = false;
   bool readback = false;   // not a missed latch: a programmed word did not read back (the registers' state is not known)
   bool acceptedFrame = false;
+  bool flushed = false;    // CTL_FLUSH was written: from here on a frame start can take the program
   uint32_t us = 0, irqs = 0, slices = 0, flush = 0;
   uint32_t mask = 0;       // the CTL_FLUSH bits this flush wrote (the base plan's, the cursor's, or both)
   uint32_t frame = 0;      // INTF1's FRAME_COUNT at the latch as observed (0: no flush went out)
@@ -478,7 +479,7 @@ struct Stats {
   uint64_t dropped = 0, cursorDrops = 0, underrunFrames = 0, settled = 0, unsettled = 0, gaveUps = 0, rearmed = 0;
   // SMMU faults by the output whose window they were in (0 the panel, 1 the external display), checks that found a compressed frame's
   // decoder in error, and the new frames taken off for either.
-  uint64_t faults[2] = {}, decodeErrors = 0, withdrawn = 0;
+  uint64_t faults[2] = {}, unclearFaults = 0, decodeErrors = 0, withdrawn = 0;
   // The cursor plane's route (Flipper::verifyRoute): the whole route read back, the base words read back after a flip of the same
   // program, and how many of either did not match.
   uint64_t routeVerified = 0, routeBaseChecks = 0, routeMismatches = 0;
@@ -521,9 +522,9 @@ struct Stats {
          "re-armed %llu; %s%u",
          n(dropped), n(cursorDrops), n(underrunFrames), n(settled), n(unsettled), n(gaveUps), n(rearmed),
          suspended ? "suspended, re-arm tries spent " : "serving, re-arm tries spent ", probes);
-    if (faults[0] || faults[1] || decodeErrors)
-      line("recovery: SMMU faults: panel %llu, external %llu; UBWC decode errors %llu; %llu new frames taken off", n(faults[0]), n(faults[1]),
-           n(decodeErrors), n(withdrawn));
+    if (faults[0] || faults[1] || unclearFaults || decodeErrors)
+      line("recovery: SMMU faults: panel %llu, external %llu, unclear %llu; UBWC decode errors %llu; %llu new frames taken off", n(faults[0]),
+           n(faults[1]), n(unclearFaults), n(decodeErrors), n(withdrawn));
   }
 };
 
@@ -616,8 +617,6 @@ class Flipper {
   };
   DirectStamp directStamp[smmu::kSlots];
   bool directShown = false, directUncertain = false, directFailed = false;
-  bool directShadowLatched = false;  // retry TLB cleanup without staging another shadow flush
-  int directHeldLease = -1;         // a held-only cached window whose lease stays until the shadow latches
   bool directCounterVerified = false;
   uint32_t directFlush = 0;
   unsigned directStage = 0;
@@ -736,10 +735,11 @@ class Flipper {
   void chargeFault(const Fault &f, const char *what)
   {
     shownFaults += f.owner == FaultOwner::panel;
-    uint64_t &count = st.faults[f.owner == FaultOwner::external];
+    uint64_t &count = f.owner == FaultOwner::unclear ? st.unclearFaults : st.faults[f.owner == FaultOwner::external];
     if (++count <= 8 || count % 1000 == 0) noteFault(f, what);
     hw.withTlbLock([&] {
-      hw.smmuWr(plan.cb + smmu::kFsr, (f.status & smmu::kFsrFaults) | smmu::kFsrMulti);
+      SmmuIo io{hw};
+      smmu::clearFault(io, plan.cb);
       hw.barrier();
     });
   }
@@ -1237,6 +1237,7 @@ class Flipper {
     // A second edge drains a replaced glyph before its IOVA can be recycled.
     Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs(), beforeSeq)
                                     : waitLatch(waitMask, beforeSeq);
+    l.flushed = true;
     if (sample) {
       presentTiming.flush(flushUs);
       if (l.ok && !l.acceptedFrame) {
@@ -1458,6 +1459,13 @@ class Flipper {
     releaseSlot(s);
     return true;
   }
+  // The windows whose invalidation was not acknowledged when they went, tried again when a window is wanted. One that still is not stays
+  // out of use with its pin (victim, find) and is no one else's: the window taken instead has a TLB sync of its own (mapPages).
+  void reclaimWindows()
+  {
+    for (unsigned i = 0; i < smmu::kSlots; ++i)
+      if (slots.slot[i].quarantined && int(i) != slots.shown && int(i) != slots.pending && !(rec.held & (1u << i))) evict(i);
+  }
   bool evictCursor(unsigned s)
   {
     auto &w = window(s);
@@ -1604,6 +1612,7 @@ class Flipper {
     uint64_t mapUs = 0;
     bool mapped = false;
     if (s < 0) {
+      reclaimWindows();
       s = slots.victim(rec.held);   // never a window an unanswered flush can still reach
       if (s < 0) {
         // On the panel, waiting, or held by a flush that did not latch: this frame cannot be shown either.
@@ -2106,7 +2115,7 @@ class Flipper {
         if (!evictCursor(s)) return CursorResult::mapping;
       }
       const char *why = nullptr;
-      if (!hw.surfaceMap(g, pages, maxPages, &w.pages, &w.cookie, &why, nullptr, true)) return CursorResult::mapping;
+      if (!hw.surfaceMap(g, pages, maxPages, &w.pages, &w.cookie, &why, true)) return CursorResult::mapping;
       w.key = g.surface;
       w.key2 = g.memory;
       if (!w.pages || uint64_t(w.pages) * 4096 < g.offset + bytes || !mapPages(s, w.pages, &why)) {
@@ -2220,8 +2229,10 @@ class Flipper {
       r.frame.flushMask = l.mask;   // the cursor's own flush: its pipe's bit, or the mixer stage's with a show or a hide
       l.publish(r.frame);
       if (!l.ok) {
-        if (leased) directUncertain = directFailed = true;
-        else if (!l.readback) {
+        if (leased) {
+          // Refused before its flush: the direct frame is as it was, and cursorStaged keeps the stage words for the next retirement.
+          if (l.flushed) directUncertain = directFailed = true;
+        } else if (!l.readback) {
           // A latch that did not come: this update is dropped (refused; the plane goes off below and the caller composes the
           // cursor), flips stay on. The glyph it staged stays mapped until a latch of the cursor's pipes has passed.
           if (next.visible()) rec.cursorHeld = next.slot;
@@ -2316,72 +2327,117 @@ class Flipper {
   uint32_t retireDirect(PianoDpuFlipRequest &r, bool keepCursor = false)
   {
     if (!directBusy()) return r.result = kPianoDpuFlipShown;
-    if (!directShadowLatched) {
-      const uint32_t pending = directUncertain ? directFlush | (cursorStaged ? overlay::kCursorStageFlush : 0) : 0;
-      const auto base = directBasePlan(pending);
-      if (!base.ok || base.baseStage != directStage) return r.result = kPianoDpuFlipIndeterminate;
-      // Always try the emergency shadow on a verified route. Retain the leases
-      // if the drain below cannot prove a clean stop.
-      underruns();
-      static constexpr overlay::CursorTarget hidden{};
-      const bool preserve = keepCursor && !directUncertain && !cursorStaged;
-      const Latch l = flushTo(Target{}, directFlush, preserve ? nullptr : &hidden);
-      r.latchUs = l.us;
-      r.flushMask = l.mask;
-      l.publish(r);
-      if (!l.ok || !settleFault("under a direct frame") || underruns())
-        return holdDirect(r);
-      directShadowLatched = true;
-    }
-    // The shadow latched: nothing the older flush could reach stays staged, so a held-only window's lease can end while the
-    // cached window stays mapped and pinned.
-    if (directHeldLease >= 0) {
-      const unsigned held = unsigned(directHeldLease);
-      directHeldLease = -1;
-      if (slots.slot[held].cookie) hw.surfaceLease(slots.slot[held].cookie, nullptr);
-    }
-    const int shown = slots.shown, pending = slots.pending;
-    for (unsigned i = 0; i < smmu::kSlots; ++i) {
-      if (!slots.slot[i].key || (int(i) != shown && int(i) != pending && !slots.slot[i].quarantined)) continue;
-      if (!evict(i)) return holdDirect(r);
-    }
-    slots.shown = slots.pending = -1;
-    directShadowLatched = directShown = directUncertain = false;
+    const uint32_t pending = (directUncertain ? directFlush : 0) | (cursorStaged ? overlay::kCursorStageFlush : 0);
+    const auto base = directBasePlan(pending);
+    if (!base.ok || base.baseStage != directStage) return r.result = kPianoDpuFlipIndeterminate;
+    // Always try the emergency shadow on a verified route. Retain the leases
+    // if the drain and the readback below cannot prove a clean stop.
+    underruns();
+    static constexpr overlay::CursorTarget hidden{};
+    const bool preserve = keepCursor && !directUncertain && !cursorStaged;
+    const Latch l = flushLeased(Target{}, directFlush, preserve ? nullptr : &hidden);
+    r.latchUs = l.us;
+    r.flushMask = l.mask;
+    l.publish(r);
+    if (!l.ok) return holdDirect(r);
+    // The direct frame is over and the answer is Shown: what is found from here on is about the translation, a pin or the streak, and
+    // a caller told anything else would keep its lease on a surface no pipe scans.
+    r.result = kPianoDpuFlipShown;
+    const bool failed = directFailed;
+    directEnded();
+    if (underruns() && cfg.underrun) ++st.underrunFrames;
     ++st.toBoot;
-    if (directFailed) {
-      // The frame that failed is off the panel and its lease back: it cost itself. A streak of them gives flips up like any other.
-      directFailed = false;
-      troubled("a direct frame failed", "the shadow is on the panel", true);
-      if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
+    const Fault f = fault();
+    if (f.owner == FaultOwner::unclear && !unambiguousBank()) {
+      // Not known to be our bank: nothing in it is ours to clear or to invalidate. The windows keep their pins.
+      noteFault(f, "under a direct frame");
+      slots.shown = slots.pending = -1;
+      fail("an SMMU fault under a direct frame, in a bank not known to be ours");
+      return r.result;
     }
-    return r.result = kPianoDpuFlipShown;
+    // Whoever's it was, that access was terminated and its frame is off the panel. Left recorded, a bank that reads HUPCF back 0
+    // terminates every later read of both outputs.
+    if (f.owner != FaultOwner::none) chargeFault(f, "under a direct frame");
+    // Not acknowledged: the window keeps its pin, out of use, until it is (reclaimWindows).
+    reclaimWindows();
+    const int left[] = {slots.shown, slots.pending};
+    for (const int i : left)
+      if (i >= 0 && slots.slot[i].key) evict(unsigned(i));
+    slots.shown = slots.pending = -1;
+    // The frame that failed is off the panel and its lease back: it cost itself. A streak of them gives flips up like any other.
+    if (failed) troubled("a direct frame failed", "the shadow is on the panel", true);
+    return r.result;
   }
 
+  // The flush a producer's lease ends on: drained (waitDirectLatch), none of its stores refused (KernelHw::store: CTL_FLUSH then reads 0
+  // with nothing taken), and both pipes read back t's address. The links count on without any of it, and a pipe still scans the window
+  // it had: no latch then, for every caller.
+  Latch flushLeased(const Target &t, uint32_t flush, const overlay::CursorTarget *cursor, PianoDpuCursorResult *cursorResult = nullptr,
+                    bool flushCursor = false)
+  {
+    const uint64_t refused = __atomic_load_n(&hw.refusedStores, __ATOMIC_RELAXED);
+    Latch l = flushTo(t, flush, cursor, cursorResult, flushCursor);
+    if (!l.ok) return l;
+    l.ok = __atomic_load_n(&hw.refusedStores, __ATOMIC_RELAXED) == refused;
+    if (!t.ubwc)   // tiles: flushTo has read every word back
+      for (unsigned i = 0; i < path.count; ++i) {
+        const auto &p = path.pipe[i];
+        const uint64_t b = kMdp + kPipes[p.pipe].base;
+        l.ok &= hw.rd(b + kSrc0Addr) == rectAddress(p.offset[0], t) && (!p.multirect || hw.rd(b + kSrc1Addr) == rectAddress(p.offset[1], t));
+      }
+    if (l.ok) return l;
+    l.readback = true;
+    routeChanged();
+    hw.note("a direct frame's flush %08x is not what the pipes hold: the leases stay", l.mask);
+    return l;
+  }
+
+  // The boot framebuffer is on both pipes and both links drained the frame before it (flushLeased): no pipe fetches a window any more,
+  // so every producer has its surface back, whatever the checks after it say of the panel or the translation. By slot, not by shown and
+  // pending: that same latch forgets both after a toBoot that was dropped (bootPending). A window keeps its pin and mapping until its
+  // TLB invalidation is acknowledged.
+  void directEnded()
+  {
+    for (const auto &slot : slots.slot)
+      if (slot.cookie) hw.surfaceLease(slot.cookie, nullptr);
+    directShown = directUncertain = directFailed = false;
+  }
+
+  // A flush that carried a direct frame, or replaces one, has no clean answer: the pipes can still fetch either window.
   uint32_t holdDirect(PianoDpuFlipRequest &r)
   {
     directUncertain = directFailed = true;
     return r.result = kPianoDpuFlipIndeterminate;
   }
 
-  // A cached window that is shown, pending or held by an unanswered flush is not reject-evictable: its PTEs may still be fetched.
-  // Retain it with its pin and mapping and take the shadow path. A pending window keeps the request's lease until it retires with the
-  // shadow; a window only held keeps it through the shadow's latch too (its older flush can still latch and fetch it after the
-  // caller drops its own lease reference), then its lease is detached and the idle window stays cached and pinned.
-  uint32_t rejectDirect(PianoDpuFlipRequest &r, unsigned slot, uint32_t reason)
+  // A refusal before the flush: no register points at the window mapped for this frame (slot, -1: none), which is let go or keeps its
+  // pin while its TLB invalidation is not acknowledged, and the display is what it was: the frame on it is still served. Unless an
+  // ordinary flush with no answer yet can still put this very memory on the panel (slots.pending, rec.held). The caller drops its lease
+  // with the refusal, so that window takes the lease over until the shadow has drained it: Indeterminate asks the caller for that.
+  uint32_t rejectDirect(PianoDpuDirectRequest &request, int slot, uint32_t reason)
   {
-    if (int(slot) == slots.shown) return holdDirect(r);
-    if (int(slot) == slots.pending) return holdDirect(r);
-    if (rec.held & (1u << slot)) {
-      if (slots.slot[slot].cookie) directHeldLease = int(slot);
-      return holdDirect(r);
+    auto &r = request.flip;
+    const auto reachable = [&](int i) { return i == slots.pending || (rec.held & (1u << i)); };
+    if (slot >= 0 && slot != slots.shown && !reachable(slot)) {
+      hw.surfaceLease(slots.slot[slot].cookie, nullptr);
+      evict(unsigned(slot));
     }
-    return evict(slot) ? r.result = reason : holdDirect(r);
+    bool kept = false;
+    for (int i = 0; i < int(smmu::kSlots); ++i) {
+      const smmu::Slot &w = slots.slot[i];
+      if (!w.cookie || !reachable(i) || w.key2 != r.memory) continue;
+      hw.surfaceLease(w.cookie, request.lease);
+      kept = true;
+    }
+    directUncertain |= kept;
+    return r.result = kept ? kPianoDpuFlipIndeterminate : reason;
   }
 
   overlay::Plan directBasePlan(uint32_t allowedPending = 0)
   {
     if (!directCounterVerified || !path.ok || path.ctl < 0 || path.count != 2 || cfg.flush || !bondedDirect()) return {};
     const bool pendingCursor = (allowedPending & ~overlay::kCursorFlush) && cursorStaged;
+    const bool pendingBase = allowedPending & path.flushMask;
     const uint64_t ctl = path.flushPa() - kCtlFlush;
     const auto read = [&](uint64_t pa) {
       const uint32_t value = hw.rd(pa);
@@ -2429,13 +2485,13 @@ class Flipper {
       const auto unpack = read(b + kUnpack), liveOp = read(b + kOpMode);
       // current advances only after the bonded drain. While retiring an unanswered flush the pipes can already
       // contain the pending UBWC program, or the linear program written by a previous shadow attempt.
-      if (allowedPending && ubwcStaged && slots.pending >= 0 && submitted[slots.pending].ubwc &&
+      if (pendingBase && ubwcStaged && slots.pending >= 0 && submitted[slots.pending].ubwc &&
           unpack == kTileUnpack && liveOp == (p.opMode | kOpBwcEnable)) continue;
-      const bool linearPending = current.ubwc && allowedPending && unpack == p.unpack;
+      const bool linearPending = current.ubwc && pendingBase && unpack == p.unpack;
       if (!linearPending && unpack != (yuvBase.on ? yuv.unpack : current.ubwc ? kTileUnpack : p.unpack)) return {};
-      const bool pendingLinearOp = current.ubwc && allowedPending && liveOp == (p.opMode & ~kOpBwcEnable);
+      const bool pendingLinearOp = current.ubwc && pendingBase && liveOp == (p.opMode & ~kOpBwcEnable);
       if (liveOp != op && !pendingLinearOp) return {};
-      if (!allowedPending && (read(b + kSrc0Addr) != current.base || read(b + kSrcFormat) != format ||
+      if (!pendingBase && (read(b + kSrc0Addr) != current.base || read(b + kSrcFormat) != format ||
                               (read(b + kYStride0) & 0xffffu) != current.stride)) return {};
     }
     return base;
@@ -2722,23 +2778,23 @@ class Flipper {
     const Need need = checkSurface(r, kPianoDpuDirectVersion, ubwc);
     if (need.result != kPianoDpuFlipShown) return r.result = need.result;
     if (r.width != kPanelWidth || r.height != kPanelHeight) return r.result = kPianoDpuFlipSize;
-    if (conflictsWithLiveLayout(r.memory, frameTarget(0, r, ubwc))) return r.result = kPianoDpuFlipFormat;
     const auto base = directBasePlan();
     if (!base.ok) return r.result = kPianoDpuFlipPlan;
-    if (!hw.surfaceDirectCurrent(r, request.seed)) return r.result = kPianoDpuFlipStale;
+    // The verified route this frame's retirement goes back by, before anything can be in flight or a refusal has to ask for it.
+    directFlush = overlay::transition({}, base).flush;
+    directStage = base.baseStage;
+    if (conflictsWithLiveLayout(r.memory, frameTarget(0, r, ubwc))) return rejectDirect(request, -1, kPianoDpuFlipFormat);
+    if (!hw.surfaceDirectCurrent(r, request.seed)) return rejectDirect(request, -1, kPianoDpuFlipStale);
 
     const uint64_t t0 = hw.nowUs(), length = hw.surfaceLength(r);
     if (need.offset + need.bytes > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
-      return r.result = kPianoDpuFlipSize;
+      return rejectDirect(request, -1, kPianoDpuFlipSize);
     const int old = slots.shown;
     if (old >= 0 && (slots.slot[old].key == r.surface || slots.slot[old].key2 == r.memory))
-      return r.result = kPianoDpuFlipStale;
-    // Even the first cache eviction can need holdDirect on a TLB timeout. Save its verified retirement route first.
-    directFlush = overlay::transition({}, base).flush;
-    directStage = base.baseStage;
+      return rejectDirect(request, -1, kPianoDpuFlipStale);
     // The swapchain's other frames stay mapped: a window of the same backing and layout is shown again as it is, and the frame
     // on the panel is kept (its lease dropped) for the next frame instead of being unmapped after every latch. A window still
-    // pending or held by an unanswered flush is reused as it is too; rejectDirect keeps it mapped and pinned on a refusal.
+    // pending or held by an unanswered flush is reused as it is too; rejectDirect keeps it mapped, pinned and leased on a refusal.
     const DirectStamp stamp = directStampOf(request, ubwc, length);
     int hit = slots.find(r.surface, r.memory);
     bool cached = false;
@@ -2747,51 +2803,48 @@ class Flipper {
       cached = directCacheHit(unsigned(hit), wanted, length);
       if (cached) {
         directStamp[hit] = wanted;
-      } else if (int(hit) != slots.shown && int(hit) != slots.pending && !(rec.held & (1u << unsigned(hit)))) {
-        if (!evict(unsigned(hit))) return holdDirect(r);
-        hit = -1;
       } else {
-        hit = -1;   // a flush that did not latch can still reach it: the victim rule leaves it alone
+        // Let go, unless a flush that did not latch can still reach it: the victim rule leaves that one alone.
+        if (hit != slots.shown && hit != slots.pending && !(rec.held & (1u << unsigned(hit)))) evict(unsigned(hit));
+        hit = -1;
       }
     }
     int s = hit;
     if (!cached) {
       // A retained mapping of the same surface for another backing (new pages after a resize) is let go before the new one is
-      // mapped, with its TLB invalidation acknowledged.
+      // mapped. One whose TLB invalidation is not acknowledged keeps its pin, out of use: no reason to refuse another window.
+      reclaimWindows();
       for (unsigned i = 0; i < smmu::kSlots; ++i) {
-        if (!slots.slot[i].key || slots.slot[i].key != r.surface) continue;
+        if (!slots.slot[i].key || slots.slot[i].key != r.surface || slots.slot[i].quarantined) continue;
         if (int(i) == slots.shown || int(i) == slots.pending || (rec.held & (1u << i))) continue;
-        if (!evict(i)) return holdDirect(r);
+        evict(i);
       }
       s = slots.victim(rec.held);
-      if (s < 0) return r.result = kPianoDpuFlipSlots;
+      if (s < 0) return rejectDirect(request, -1, kPianoDpuFlipSlots);
     }
     overlay::CursorTarget nextCursor;
     if (hasCursor) {
       resetCursorOutcome(*cursor);
       cursor->result = prepareCursor(*cursor, nextCursor);
-      if (cursor->result != CursorResult::shown) return r.result = kPianoDpuFlipCursorRefused;
+      if (cursor->result != CursorResult::shown) return rejectDirect(request, -1, kPianoDpuFlipCursorRefused);
     }
     const auto index = unsigned(s);
-    if (cached) {
-      hw.surfaceLease(slots.slot[index].cookie, request.lease);
-    } else {
-      if (slots.slot[index].key && !evict(index)) return holdDirect(r);
+    if (!cached) {
+      if (slots.slot[index].key && !evict(index)) return rejectDirect(request, -1, kPianoDpuFlipMemory);
       directStamp[index] = {};
       unsigned count = 0;
       void *cookie = nullptr;
       const char *why = nullptr;
-      if (!hw.surfaceMap(r, pages, smmu::kSlotPages - smmu::kGuardPages, &count, &cookie, &why, request.lease))
-        return r.result = kPianoDpuFlipMemory;
+      if (!hw.surfaceMap(r, pages, smmu::kSlotPages - smmu::kGuardPages, &count, &cookie, &why))
+        return rejectDirect(request, -1, kPianoDpuFlipMemory);
       if (uint64_t(count) * 4096 < length) {
         hw.surfaceRelease(cookie);
-        return r.result = kPianoDpuFlipSize;
+        return rejectDirect(request, -1, kPianoDpuFlipSize);
       }
       slots.take(index, r.surface, r.memory, cookie, count);
       if (!mapPages(index, count, &why)) {
-        if (slots.slot[index].quarantined) return holdDirect(r);
-        releaseSlot(index);
-        return r.result = kPianoDpuFlipMemory;
+        if (!slots.slot[index].quarantined) releaseSlot(index);
+        return rejectDirect(request, -1, kPianoDpuFlipMemory);
       }
       backingBytes[index] = length;
       cleanEpochs[index] = {};
@@ -2803,25 +2856,33 @@ class Flipper {
     }
     const unsigned count = slots.slot[index].pages;
     if (!hw.surfaceDirectClean(tables.slotL3(index), count, length))
-      return rejectDirect(r, index, kPianoDpuFlipClean);
+      return rejectDirect(request, s, kPianoDpuFlipClean);
     if (!hw.surfaceDirectProducer(request))
-      return rejectDirect(r, index, kPianoDpuFlipFence);
+      return rejectDirect(request, s, kPianoDpuFlipFence);
     if (!hw.surfaceDirectCurrent(r, request.seed))
-      return rejectDirect(r, index, kPianoDpuFlipStale);
+      return rejectDirect(request, s, kPianoDpuFlipStale);
     if (nextCursor.visible() && !hw.surfaceDirectCurrent(cursor->glyph, cursor->glyphSeed)) {
       cursor->result = CursorResult::mapping;
-      return rejectDirect(r, index, kPianoDpuFlipCursorRefused);
+      return rejectDirect(request, s, kPianoDpuFlipCursorRefused);
     }
-    if (ubwc && !pianodpu::ubwc::programDecoder(hw, decoderTold)) return rejectDirect(r, index, kPianoDpuFlipFormat);
+    if (ubwc && !pianodpu::ubwc::programDecoder(hw, decoderTold)) return rejectDirect(request, s, kPianoDpuFlipFormat);
+    // Nothing below refuses before the flush but a cursor word that does not read back. The caller holds the lease through this call;
+    // the window holds it from here to the latch of the frame after it, or of the shadow.
+    const int waiting = slots.pending;
     slots.pending = s;
+    hw.surfaceLease(slots.slot[index].cookie, request.lease);
     r.workUs = uint32_t(hw.nowUs() - t0);
     const uint32_t cursorMask = overlay::cursorFlush(cursorShown, nextCursor, hasCursor);
     const bool moved = overlay::cursorMoved(cursorShown, nextCursor, cursorMask);
     const Target next = submitted[index] = frameTarget(index, r, ubwc);
-    const auto l = flushTo(next, directFlush, &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
+    const auto l = flushLeased(next, directFlush, &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
     r.latchUs = l.us;
     r.flushMask = l.mask;
     l.publish(r);
+    if (!l.ok && !l.flushed) {
+      slots.pending = waiting;
+      return rejectDirect(request, s, kPianoDpuFlipCursorRefused);
+    }
     if (!l.ok || !settleFault("at a direct flip", s) || (ubwc && ubwcError()) || underruns() || !hw.surfaceDirectProducer(request))
       return holdDirect(r);
 
@@ -2867,11 +2928,11 @@ class Flipper {
       const uint32_t u = underruns();
       shownFaults = 0;
       if (!known) {
-        if (directShown) directUncertain = directFailed = true;
+        if (directBusy()) directUncertain = directFailed = true;   // the return's to settle: only it ends the lease
         else watchRevert("an SMMU fault while a surface was shown");
       } else if (faulted || (cfg.underrun && u)) {
         if (cfg.underrun && u) hw.note("watch: underrun %08x while a surface was shown", u);
-        if (directShown) directUncertain = directFailed = true;
+        if (directBusy()) directUncertain = directFailed = true;
         // The surface fetches the same every frame: one underrun in a check is counted (a burst elsewhere in the system), the
         // second check in a row with one gives flips up for a while.
         else if (++watchUnderruns < kWatchUnderruns) {
@@ -3003,7 +3064,7 @@ class Flipper {
                                   : rec.suspended() ? "gave up (copies until a flip latches again)" : "serving");
     st.formatClean([&](auto... args) { hw.note(args...); });
     st.formatRoute([&](auto... args) { hw.note(args...); });
-    if (st.dropped || st.underrunFrames || st.faults[0] || st.faults[1] || st.decodeErrors) st.formatRecovery([&](auto... args) { hw.note(args...); }, rec.suspended(), rec.probes);
+    if (st.dropped || st.underrunFrames || st.faults[0] || st.faults[1] || st.unclearFaults || st.decodeErrors) st.formatRecovery([&](auto... args) { hw.note(args...); }, rec.suspended(), rec.probes);
     st.windowStartUs = now;
     st.windowFlips = st.windowRefused = 0;
   }
@@ -3176,13 +3237,19 @@ class Flipper {
     hw.note("recovery: gave up flips (%u): %s (%u in a row): the pipes back to the boot framebuffer", rec.gaveUp, what, streak);
     const bool hasCursor = cursorShown.visible() || cursorStaged;
     const overlay::CursorTarget hidden;
-    const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, hasCursor ? &hidden : nullptr);
+    const bool leased = directBusy();
+    const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : leased ? path.flushMask : 0;
+    const Latch l = leased ? flushLeased(Target{}, mask, hasCursor ? &hidden : nullptr)
+                           : flushTo(Target{}, mask, hasCursor ? &hidden : nullptr);
     if (!l.ok) {
-      if (scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
+      // A pipe perhaps still scans a leased window: the caller's next return ends that, which a quarantine would refuse for the boot.
+      if (leased) directUncertain = true;
+      else if (scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
       hw.note("revert: the boot framebuffer did NOT latch (flush %08x after %u us): translation and windows left as they are", l.flush, l.us);
       fail(what);
       return false;
     }
+    directEnded();
     if (!settleFault("at the give-up's flush")) {   // the boot framebuffer's own: the translation is not sound
       revert("an SMMU fault at the give-up's flush");
       return false;
@@ -3191,7 +3258,6 @@ class Flipper {
     slots.shown = slots.pending = -1;
     rec.held = 0;
     rec.cursorHeld = -1;
-    directHeldLease = -1;
     for (unsigned i = 0; i < smmu::kSlots; ++i)
       if (slots.slot[i].key) evict(i);
     for (unsigned i = smmu::kSlots; i < smmu::kSlots + smmu::kCursorSlots; ++i) evictCursor(i);
@@ -3222,13 +3288,17 @@ class Flipper {
     const bool hasCursor = cursorShown.visible() || cursorStaged;
     const overlay::CursorTarget hidden;
     const bool fault = smmuOn && (hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
-    const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : fault ? path.flushMask : 0;
-    const Latch l = flushTo(Target{}, mask, hasCursor ? &hidden : nullptr);
+    const bool leased = directBusy();
+    const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : fault || leased ? path.flushMask : 0;
+    const Latch l = leased ? flushLeased(Target{}, mask, hasCursor ? &hidden : nullptr)
+                           : flushTo(Target{}, mask, hasCursor ? &hidden : nullptr);
     if (!l.ok) {
-      if (fault || scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
+      if (leased) directUncertain = true;   // as at a give-up
+      else if (fault || scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
       hw.note("revert: the boot framebuffer did NOT latch (flush %08x after %u us): translation and windows left as they are", l.flush, l.us);
       return;
     }
+    directEnded();
     if (fault && (!unambiguousBank() || (path.count == 2 && !linearProgram(Target{})))) {
       quarantine();
       hw.note("revert: uncertain fault ownership or splash readback, keeping all pins");
@@ -3237,7 +3307,6 @@ class Flipper {
     slots.shown = slots.pending = -1;
     rec.held = 0;
     rec.cursorHeld = -1;
-    directHeldLease = -1;
     const bool restored = smmuStop("revert");
     for (unsigned i = 0; i < smmu::kSlots; ++i) {
       if (!slots.slot[i].key) continue;
