@@ -51,9 +51,11 @@ MODULE = Path('/lib/modules/apfs.ko')
 PROGRAMS = Path('/opt/piano/bin')          # mkapfs, apfsck, macho-inventory and lzma-encode built for the tablet
 SUMS = Path('/opt/piano/prebuilt.sha256')  # the release's prebuilt archives: SHA-256, two spaces, file name
 PREBUILT = REPO / 'tooling/build/support/prebuilt.py'
+UEFI_BYTES = 8 << 20   # of the modules together, when their list is not here yet
 ROLES = ('kernel', 'kexts', 'setup')       # the archives an installation takes; the programs are in the last one, as their package
 SCAN = 'EFI/UniXNU/scan'                   # what an update needs of the installed system: its volumes and the code it trusts
 TRUST_CACHES = ('StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')   # Apple's, of one macOS
+COVER = 'nanosic/piano/MCU_Upgrade.bin'    # the keyboard cover's controller image, as boards/piano/modules.toml names it
 BOOT_PARTS = dict(selector='selector.bin', uefi=release_files.UEFI)   # of the setup archive: what boot_a gets behind Android's kernel
 
 
@@ -169,49 +171,45 @@ def setup_recipe_rows_from_bytes(data):
     return rows
 
 
-def offline_ready(mode, esp_has_env=False, adopted_system=False, change=False, sums=SUMS):
-    """True when 100% of files required by MODE are already present and SHA-256-verified in local caches that survive
-    any partition step of MODE, allowing Maintenance Linux to skip Wi-Fi setup completely."""
+def absent(mode, esp_has_env=False, adopted_system=False, change=False, sums=SUMS, sizes=None):
+    """(name, bytes) of every file MODE needs that no cache holds whole, checked by SHA-256, among the caches that survive the partition
+    step of MODE. SIZES: {archive: bytes} as the release manifest says. bytes None: not known here, or MODE cannot be told at all."""
     if mode == 'restore-android':
-        return True
-    if mode not in ('update', 'reinstall-macos', 'install'):
-        return False
-    # Clean install formats ESP and Shared during the partition step before downloads run, so only RAM / external USB count.
-    include_internal = mode != 'install'
-    sums_path = Path(sums)
-    if not sums_path.is_file():
-        return False
+        return
+    sizes, sums_path = sizes or {}, Path(sums)
     try:
         want = transfer.parse_sha256sums(sums_path.read_text())
-    except OSError:
-        return False
+        if mode not in ('update', 'reinstall-macos', 'install'):
+            raise ValueError(mode)
+    except (OSError, ValueError):
+        yield mode, None
+        return
+    # Clean install formats ESP and Shared during the partition step before downloads run, so only RAM / external USB count.
+    include_internal = mode != 'install'
     if not (include_internal and esp_has_env):
         if not transfer.find_cached_file('installer.img', sha256=want.get('installer.img'), include_internal=include_internal):
-            return False
+            yield 'installer.img', sizes.get('installer.img')
     archives = tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']
-    setup_data = None
     for role in ROLES:
         name = archives[role]
         expected_sha = want.get(name)
-        if not expected_sha:
-            return False
         if role == 'setup':
-            setup_data = transfer.read_cached_bytes(name, expected_sha, include_internal=include_internal)
-            if setup_data is None:
-                return False
-        elif not transfer.find_cached_file(name, sha256=expected_sha, include_internal=include_internal):
-            return False
-    try:
-        remote_uefi = setup_recipe_rows_from_bytes(setup_data)
-    except (OSError, RuntimeError, tarfile.TarError, ValueError):
-        return False
-    unique_uefi = {}
-    for row in remote_uefi:
-        unique_uefi.setdefault(row[1], row)
-    for url, uefi_sha, uefi_size in unique_uefi.values():
-        filename = Path(str(url).split('?', 1)[0]).name
-        if not transfer.find_cached_file(filename, sha256=uefi_sha, size=uefi_size, include_internal=include_internal):
-            return False
+            data = transfer.read_cached_bytes(name, expected_sha, include_internal=include_internal) if expected_sha else None
+            if data is None:
+                yield name, sizes.get(name)
+                yield 'uefi', UEFI_BYTES   # its list is in that archive
+                continue
+            try:
+                unique_uefi = {row[1]: row for row in reversed(setup_recipe_rows_from_bytes(data))}
+            except (OSError, RuntimeError, tarfile.TarError, ValueError):
+                yield 'uefi', UEFI_BYTES
+                continue
+            for url, uefi_sha, uefi_size in unique_uefi.values():
+                filename = Path(str(url).split('?', 1)[0]).name
+                if not transfer.find_cached_file(filename, sha256=uefi_sha, size=uefi_size, include_internal=include_internal):
+                    yield filename, uefi_size
+        elif not expected_sha or not transfer.find_cached_file(name, sha256=expected_sha, include_internal=include_internal):
+            yield name, sizes.get(name)
     build = macos_release.build()
     _, members = transfer.apple_members(build)
     if mode == 'update' and not change:
@@ -222,8 +220,22 @@ def offline_ready(mode, esp_has_env=False, adopted_system=False, change=False, s
         member = members[comp]
         require_key = comp == 'OS' or bool(member.get('plain'))
         if not transfer.has_cached_apple_member(build, member, require_key=require_key, include_internal=include_internal):
-            return False
-    return True
+            yield member['file'], member.get('compressed', member['bytes'])
+
+
+def offline_ready(mode, esp_has_env=False, adopted_system=False, change=False, sums=SUMS):
+    """True when 100% of files required by MODE are already present and SHA-256-verified in local caches that survive
+    any partition step of MODE, allowing Maintenance Linux to skip Wi-Fi setup completely."""
+    return not any(True for _ in absent(mode, esp_has_env, adopted_system, change, sums))
+
+
+def missing_bytes(*args, **options):
+    """What MODE still has to download, for the Wi-Fi page; None when a size is not known. The arguments of absent()."""
+    sizes = [size for _, size in absent(*args, **options)]
+    return None if None in sizes else sum(sizes)
+
+
+KEPT_MODULES = 'uefi-modules'   # in release.out: what tablet.py keep_modules() leaves on the tablet for the next version
 
 
 def prefetch_uefi(release, cache, progress=None):
@@ -271,9 +283,29 @@ def published(release, cache, rows, progress=None):
             return
         transfer.get(url, path, track, digest)
 
-    if unique_remote:
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(fetch_remote, unique_remote.values()))
+    def missing(rows, at_once):
+        """The ROWS that did not arrive, and why the last one did not."""
+        lost, why = [], None
+        with ThreadPoolExecutor(at_once) as pool:
+            for row, future in [(row, pool.submit(fetch_remote, row)) for row in rows]:
+                try:
+                    future.result()
+                except InterruptedError:
+                    pool.shutdown(cancel_futures=True)
+                    raise
+                except (OSError, ValueError) as error:   # not reached, or other bytes than the pinned ones
+                    lost.append(row)
+                    why = error
+        return lost, why
+
+    if unique_remote:   # some 175 small files: one lost connection among them must not end an installation (W-469)
+        lost, why = missing(unique_remote.values(), 8)
+        if lost:
+            print(f'{len(lost)} of {len(unique_remote)} files did not arrive, asking once more one by one: {why}', flush=True)
+            lost, why = missing(lost, 1)
+        if lost:
+            raise OSError(f'{len(lost)} of {len(unique_remote)} files did not arrive; what is here stays, try again or use another network or a '
+                          f'proxy: {why}') from why
 
     result = []
     for url, digest, size in rows:
@@ -295,6 +327,8 @@ def unpacked(release, cache, work):
         unpack(cache, output, (role,))
     release.status('uefi')
     release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
+    if (cache / 'uefi').is_dir():
+        shutil.copytree(cache / 'uefi', Path(release.out) / KEPT_MODULES, dirs_exist_ok=True)
     return output
 
 
@@ -371,6 +405,15 @@ def collection(output, kernelcache, reader, known, status):
     env = dict(os.environ, K273_KC=str(base), PYTHONDONTWRITEBYTECODE='1', LLVM_NM='true')
     link_collection(support['link'], output, inputs, board, env, status)
     return output / 'collection/kernelcollection.bin'
+
+
+def menu_keyboard(output, out):
+    """The start menu's copy of the controller image collection() read from this tablet's Android, or None where Android has none: the
+    menu then has the volume keys and touch. It is not one of the version's ESP files, which an installation cannot do without."""
+    source = output / 'inputs/firmware' / COVER
+    if not source.is_file() or source.read_bytes() == stock_firmware.ABSENT:
+        return None
+    return shutil.copyfile(source, out / 'menu-keyboard.bin')
 
 
 def driver_files(kc, reader, known, tree):
@@ -458,8 +501,9 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     keep = adopted.added if adopted else ()
     words, tail = boot_args.fit(line.split(), menu_config.MACOS, extra_tail_keys=keep)
     shipped, _ = boot_args.fit(shipped, menu_config.MACOS, extra_tail_keys=keep)   # the line a menu nobody changed has
-    adt = adopted.adt if adopted else device_tree.personalise((setup / 'kernel.adt').read_bytes(), release.identity, release.hw_serial,
-                                                              record['boot'])
+    template = (setup / 'kernel.adt').read_bytes()
+    adt = (device_tree.with_product(adopted.adt, template) if adopted else
+           device_tree.personalise(template, release.identity, release.hw_serial, record['boot']))
     if tail:
         adt = boot_args.with_set(adt, menu_config.MACOS, tail)
     parts['.adt'] = adt
@@ -484,7 +528,7 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     outputs = {}
     for role in ('selector', 'uefi'):
         outputs[role] = shutil.copyfile(setup / BOOT_PARTS[role], release.out / BOOT_PARTS[role])
-    result = dict(esp=tree, folder=folder, version=version, files=outputs, userland=dict(
+    result = dict(esp=tree, folder=folder, version=version, files=outputs, menu_keyboard=menu_keyboard(output, release.out), userland=dict(
         stage=userland_seed.stage(files), package=shutil.copyfile(setup / userland_seed.PACKAGE, release.out / userland_seed.PACKAGE),
         apply=shutil.copyfile(apply, release.out / userland_seed.APPLY)))
     return result
@@ -563,6 +607,9 @@ class Making:
     before = ()
     copied_bytes = 0
 
+    def clearing(self, done, total):
+        self.release.status('clear', done, total, 'bytes')
+
     def copied(self, pages):
         """Only pages actually written to the replacement system count."""
         self.copied_bytes += pages * PAGE
@@ -594,7 +641,7 @@ def assemble(device, window, recipe, downloads, release):
     making = Making(release, account_seed.load(recipe))
     release.status('scratch')
     record = direct.assemble(device, window, downloads, macos_release.build(), release.module, release.programs,
-                             making.members, making.recipe, making.prepare)
+                             making.members, making.recipe, making.prepare, making.clearing)
     (making.result['esp'] / SCAN / 'disk.json').write_text(json.dumps(record, indent=2) + '\n')
     return making.done()
 
@@ -607,7 +654,7 @@ def assemble_beside(device, window, downloads, release, esp, installed):
     making.before = program_records(esp, installed)
     release.status('scratch')
     direct.assemble_beside(device, window, downloads, macos_release.build(), release.module, release.programs,
-                           making.members, making.recipe, making.prepare, esp, making.copied)
+                           making.members, making.recipe, making.prepare, esp, making.copied, making.clearing)
     return making.done()
 
 

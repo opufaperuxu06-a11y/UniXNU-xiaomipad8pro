@@ -136,7 +136,7 @@ extern void IOHIDEventSetFloatValue(ErhaiHIDEventRef event, uint32_t field, doub
         IOPMAssertionRelease(_assertion);
         _assertion = 0;
     } else if (IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
-                                           (__bridge CFStringRef)NSProcessInfo.processInfo.processName, &_assertion) != kIOReturnSuccess) {
+                                           CFSTR("PianoMonitor Keep Awake"), &_assertion) != kIOReturnSuccess) {
         _assertion = 0;
     }
     [self changed];
@@ -320,17 +320,12 @@ static NSString *const kTrustChanged = @"com.apple.accessibility.api";
 }
 
 - (ErhaiControlState)state {
-    if (!gTapAllowed && !AXIsProcessTrusted()) return ErhaiControlNeedsAuthorization;
-    return [self wanted] ? ErhaiControlOn : ErhaiControlOff;
+    if (![self wanted]) return ErhaiControlOff;
+    return gTapAllowed || AXIsProcessTrusted() ? ErhaiControlOn : ErhaiControlNeedsAuthorization;
 }
 
 - (void)toggle {
     BOOL wanted = [self wanted];
-    if ([self state] == ErhaiControlNeedsAuthorization && wanted) {
-        NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
-        [[NSWorkspace sharedWorkspace] openURL:url];
-        return;
-    }
     ErhaiPrefs prefs = _store.prefs;
     prefs.flags[_flag] = !wanted;
     [_store save:prefs];

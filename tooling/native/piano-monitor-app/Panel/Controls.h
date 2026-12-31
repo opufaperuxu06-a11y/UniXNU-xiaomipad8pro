@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Quick controls: one-click switches shown at the top of the panel or as their own menu bar items.
+// Quick controls: one-click switches behind the panel's tiles and the settings window, each with a menu bar item of its own if wanted.
 #import <Foundation/Foundation.h>
 #import "Prefs.h"
 #import "Profile.h"
@@ -9,7 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 typedef NS_ENUM(NSInteger, ErhaiControlState) {
     ErhaiControlOff = 0,
     ErhaiControlOn,
-    ErhaiControlNeedsAuthorization,
+    ErhaiControlNeedsAuthorization,   // switched on, and without effect until macOS allows it
 };
 
 @interface ErhaiControl : NSObject

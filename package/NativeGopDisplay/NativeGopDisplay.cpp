@@ -519,9 +519,14 @@ private:
     IOReturn setDynamicMode(unsigned index);
     IOReturn applyDynamicMode(unsigned index);
     IOReturn restoreDynamicMode();
-    unsigned fPendingDynamicMode = gopmodes::kMaxTimings;   // family work loop: latest selection while API power is off
+    // The mode macOS chose last, or the one in force after a refused choice (kTimings' index; written on the family work loop). It is
+    // ahead of fRefreshHz while the display is off: the wake completion brings the panel to it.
+    unsigned fChosenMode = 0;
+    uint32_t chosenTimingID() const;
     void commitDynamicMode(unsigned index);
     void disconnectMode(gopmodes::Presentation);
+    void holdPanel();
+    bool fPanelHeld = false;   // work loop: from holdPanel to the next completed wake
     void closeModes();
     gopmodes::Presentation presentationState() const
     {
@@ -594,6 +599,7 @@ private:
     PianoGpuFrame beginFrame();
     void endFrame(PianoGpuFrame &frame, uint32_t fence);
     __attribute__((noinline)) bool drawJob(const Job &, bool covered, bool *flipped, bool *shown);
+    __attribute__((noinline)) bool flipOnceWhole(const Job &, IOSurface *base, PianoDpuFlipRequest &);
     __attribute__((noinline)) void admitProgrammed(IOMFBSwapIORequest *, const gopcompose::LayerChange &);
     __attribute__((noinline)) bool copyStats(const gopcompose::Plan &, uint64_t began,
                                             uint64_t width, uint64_t height, bool haveBase, bool first, bool thumb, bool refresh);
@@ -938,11 +944,12 @@ private:
     bool findFlipService();
     // The flip trace (GopFlipTrace.h): every PianoDpu present of the built-in display, and the swap's completion judged. The state is
     // at file scope (gFlipTrace: the class is at its allocation bound); these only build the records, never inlined (frame limits).
-    void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present) const;
+    void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present, const void *base = nullptr) const;
     void __attribute__((noinline)) traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered, bool covered) const;
     void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed, uint32_t holdUs) const;
     void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched,
                                                uint32_t holdUs) const;
+    void __attribute__((noinline)) traceDrop(IOMFBSwapIORequest *swap);
     void __attribute__((noinline)) traceSwap(uint32_t swapID, const gopcompose::SwapLayers &layers, const gopcompose::SlotKind *kinds);
     void __attribute__((noinline)) traceJob(const Job &job, const gopcompose::LayerChange &change);
     void __attribute__((noinline)) traceBegin(uint64_t serial);
@@ -969,6 +976,7 @@ private:
     bool fDirectNeedsShadow = false;                   // includes an indeterminate first flip
     bool fDirectAwaitingBase = false;                  // worker, a retired surface cannot feed refresh copies
     bool fDirectBarrier = false, fDirectBarrierDone = false, fDirectBarrierOK = false;  // fCopyLock
+    bool fDirectBarrierDark = false;                                                   // fCopyLock: the panel goes off
     uint8_t *fDirectShadowPixels = nullptr;           // worker staging, never scanned by the DPU
     uint64_t fDirectShadowSerial = 0;                 // the completed shadow for a job retrying its latch
     uint64_t fDirectLastAttempt = 0;
@@ -1001,9 +1009,16 @@ private:
     bool directProducerReady(const Job &);
     bool directSourcesCurrent(const Job &);
     bool directLeaseCurrent();
-    void __attribute__((noinline)) queueScanoutRepair();
+    void __attribute__((noinline)) queueScanoutRepair(bool always = false);
     bool __attribute__((noinline)) restoreDirect(bool keepCursor = false);
-    bool pausePresentation(bool keepParkedOnFailure = false);
+    bool __attribute__((noinline)) endDirectLease();
+    bool __attribute__((noinline)) keepDirect(bool keepCursor = false);
+    bool __attribute__((noinline)) releasePanelSurface(bool keepCursor = false, bool dark = false);
+    bool __attribute__((noinline)) copyPanelPicture();
+    void __attribute__((noinline)) clearScanout();
+    bool fCopyAnyPicture = false;   // copy worker: copyBootArtwork takes any frame, not the boot artwork alone
+    bool fBootPixels = true;        // copy worker: the boot framebuffer can still hold the picture of the start
+    bool pausePresentation(bool keepParkedOnFailure = false, bool dark = false);
     void resumePresentation();
     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   piano-dpu-pcc=1         swap_set_color_matrix logged (its raw bytes); ColorSync's ICC blocks handed to PianoDpu's PCC
@@ -1019,7 +1034,7 @@ private:
     bool fDpuPanel, fDpuSwaps, fDpuIdle;
     IOService *fDpuSlices;            // retained once found (the flip's fDpu is the copy thread's)
     const OSSymbol *fDpuSwapSymbol, *fDpuIdleDisplaySymbol, *fDpuActivitySymbol;
-    void dpuIdleDisplay(bool on);
+    bool dpuIdleDisplay(bool on);
     uint64_t fDpuSlicesLookupNext;
     uint32_t fColorCalls, fColorChanges, fColorSeen;
     uint32_t fColorFunction[kColorFunctions];
@@ -1048,7 +1063,9 @@ private:
     uint64_t fRefreshSkipped;
     bool gpuFence(uint32_t *fence, pianodisplay::Fence *direct = nullptr);
     bool readGpuFences(uint32_t *submitted, uint32_t *retired);
+    static uint64_t surfacePage(const IOSurface *);
     uint32_t querySurfaceFence(const IOSurface *, NativeAdrenoSurfaceFenceReply &);
+    uint64_t surfaceWriter(uint64_t page) const;
     bool surfaceDiscarded(const Job &);
     uint64_t pickSurfaceFence(const Job &);
     bool checkSurfaceFence(const Job &, uint32_t swapID, uint64_t picked, uint64_t &global);
@@ -1197,7 +1214,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     // The flip trace: what each job's swap handed over, by the job's serial (GopFlipTrace.h JobTable). Written under the gate when
     // the job is programmed, read by the copy thread once it took the job; traceInfo is the swap being programmed.
     gopcompose::fliptrace::JobTable trace;
-    gopcompose::fliptrace::JobInfo traceInfo;
+    gopcompose::fliptrace::JobInfo traceInfo, traceDropped;   // traceDropped: only the dropped* fields
     gopcompose::Admission admission;
     gopcompose::SwapLayers layers, composed, composedJob;
     uint64_t refused[unsigned(PianoDpuCursorResult::count)];
@@ -1228,6 +1245,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     bool needFenceExact = false;
     bool needStrictFence = false;
     gopfence::Source acquireSource = gopfence::Source::none;
+    uint64_t tracedPage = 0;      // the first page of the surface on the panel, for the flip trace: no surface is kept for it
     Job current, retry, shadow;
     gopdirect::Layer layer;
     gopvideo::Image videoPixels;
@@ -1352,8 +1370,9 @@ struct RouteRefusalCount {
 RouteRefusalCount gPlaneRouteRefusals[kPlaneRouteRefusals] = {};
 
 // The flip trace (GopFlipTrace.h, 2026-12-14), the built-in display's: file scope like the route refusals above. The copy thread
-// records presents into the ring. The family gate uses the entry saved with each worker result.
-gopcompose::fliptrace::Ring gFlipTrace;
+// records presents into the ring. The family gate uses the entry saved with each worker result. The first display allocates the ring
+// before its copy thread starts, and it stays: 20 KiB of static data has no room left in the kernel collection.
+gopcompose::fliptrace::Ring *gFlipTrace;
 gopcompose::fliptrace::JobInfo gFlipTraceJob;
 struct sysctl_oid gFlipTraceOid;
 bool gFlipTraceRegistered = false;
@@ -1926,8 +1945,9 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     uint32_t builtin = 1;   // governed default on: the token leaves the line; an explicit =0 still turns it off
     PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
     fBuiltin = builtin == 1 && !fExternal;   // D6's second display stays external
-    uint32_t dynamicRefresh = fBuiltin ? 1 : 0;
-    PE_parse_boot_argn("piano-dpu-dyn-refresh", &dynamicRefresh, sizeof(dynamicRefresh));
+    uint32_t dynamicRefresh = 0;   // the built-in panel has all its rates, whatever an older installation's boot line still says
+    if (fBuiltin || !PE_parse_boot_argn("piano-dpu-dyn-refresh", &dynamicRefresh, sizeof(dynamicRefresh)))
+        dynamicRefresh = fBuiltin ? 1 : 0;
     fWidthMM = adtNumber(node, "panel-width-mm", &number) ? static_cast<uint32_t>(number) : 239;
     fHeightMM = adtNumber(node, "panel-height-mm", &number) ? static_cast<uint32_t>(number) : 163;
     [&]() __attribute__((noinline)) {
@@ -2268,7 +2288,13 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     fShotDiagnostics = fShotEnabled && PE_parse_boot_argn("piano-dpu-snapshot", &snapshot, sizeof snapshot) && snapshot == 1;
     fShotRegistered = false;
     fShotBusy = {};
-    fSwapTimeline = new SwapState;
+    if (!__atomic_load_n(&gFlipTrace, __ATOMIC_ACQUIRE)) {
+        auto *ring = new gopcompose::fliptrace::Ring{};
+        gopcompose::fliptrace::Ring *none = nullptr;
+        if (!__atomic_compare_exchange_n(&gFlipTrace, &none, ring, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            delete ring;   // the other display was first
+    }
+    fSwapTimeline = gFlipTrace ? []() __attribute__((noinline)) { return new SwapState; }() : nullptr;   // not in this stack frame
     if (fSwapTimeline)
         fSwapTimeline->bootCover.enabled = keepBootPicture;
     fCopyLock = IOLockAlloc();
@@ -2831,7 +2857,7 @@ bool NativeGopDisplay::start_hardware()
                    frameInfo == gopframeinfo::kAbsolute ? "absolute" : "continuous", phaseUs, send);
     }
     if (fNativeModes)
-        GOPLOG("M3: display attributes published (30, 48, 50, 60, 90, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
+        GOPLOG("M3: display attributes published (60, 90, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
     else if (fDynamicRefresh)
         GOPLOG("M3: display attributes published (120 and 60 Hz, 8-bit SDR sRGB, %s)\n",
                hardwarePair() ? "hardware timing pair" : "software pacing over 120 Hz scanout");
@@ -3464,8 +3490,8 @@ void NativeGopDisplay::observeVblankStamp_gated()
 
 bool NativeGopDisplay::timedVblankEligible() const
 {
-    return fTimedPresent && fFlipMode && fRefreshContract && !hardwarePair() &&
-           fRefreshHz == pianodpu::modes::kInheritedModeHz && fDpuModeHz == fRefreshHz;
+    return fTimedPresent && fFlipMode && fRefreshContract && !hardwarePair() && fDpuModeHz &&
+           (fNativeModes || (fRefreshHz == pianodpu::modes::kInheritedModeHz && fDpuModeHz == fRefreshHz));
 }
 
 bool NativeGopDisplay::cursorVblankEligible() const
@@ -3594,8 +3620,12 @@ bool NativeGopDisplay::clean_queue_gated()
     path = Path::obsolete;
     const auto empty = dropObsoleteSwaps_gated();
     if (!empty) {
+        // The family takes a swap for a no-op when its layers equal the ones of the last completed swap. With a swap in flight
+        // that is the picture before it: a new frame drawn into that surface was dropped, and its wait then gave WindowServer
+        // the surface on the panel to draw in (W-457: 17 of 17 dropped frames).
         path = Path::noop;
-        dropNoOpSwaps_gated();
+        if (fSwapTimeline->flight.empty())
+            dropNoOpSwaps_gated();
         path = Path::marked;
         dropAbortedSwaps_gated(false);
         path = Path::dummy;
@@ -3623,6 +3653,7 @@ void NativeGopDisplay::dropHeldSwap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIOR
     const uint32_t swapID = at<uint32_t>(swap, kSwapID);
     fSwapTimeline->hold.expired++;
     fSwapTimeline->accounting.queue.local(swap);
+    traceDrop(swap);
     // Retire like the family's obsolete swaps: abort and release the queued request without advancing last-completed.
     IOMobileFramebufferLegacy::abort_swap_gated(swap, head, static_cast<IOMFBSwapCompletionState>(8));
     reinterpret_cast<OSObject *>(swap)->release();
@@ -4045,16 +4076,16 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                 return;
             using C = gopcompose::fliptrace::Count;
             uint64_t c[unsigned(C::count)];
-            gFlipTrace.take(c);
+            gFlipTrace->take(c);
             if (!c[unsigned(C::presents)])
                 return;
             GOPLOG("flip trace: %llu presents (%llu base, %llu cursor-only, %llu both, %llu back to the boot framebuffer, %llu hides; "
                    "%llu not shown), %llu swap completions; suspicious: %llu a surface the swap replaced still scanned at its "
                    "completion, %llu a second base latched in one frame, %llu a cursor flush that took the mixer, %llu a layer set "
-                   "change (machdep.native_gop_flip_trace)\n",
+                   "change, %llu a surface written while it was on the panel (machdep.native_gop_flip_trace)\n",
                    c[unsigned(C::presents)], c[unsigned(C::base)], c[unsigned(C::cursorOnly)], c[unsigned(C::both)], c[unsigned(C::boot)],
                    c[unsigned(C::hide)], c[unsigned(C::refused)], c[unsigned(C::completions)], c[unsigned(C::retScanned)],
-                   c[unsigned(C::sameFrame)], c[unsigned(C::cursorMixer)], c[unsigned(C::layersChanged)]);
+                   c[unsigned(C::sameFrame)], c[unsigned(C::cursorMixer)], c[unsigned(C::layersChanged)], c[unsigned(C::written)]);
             if (c[unsigned(C::cursorMerged)] || c[unsigned(C::cursorHeld)])
                 GOPLOG("flip trace cursor: merged=%llu held=%llu hold_us_lt250=%llu lt1000=%llu lt4000=%llu lt8000=%llu ge8000=%llu\n",
                        c[unsigned(C::cursorMerged)], c[unsigned(C::cursorHeld)], c[unsigned(C::heldBelow250)],
@@ -4308,6 +4339,7 @@ IOReturn NativeGopDisplay::swap_cancel_all(GopCancelCutoff cutoff)
 IOReturn NativeGopDisplay::dropSwap_gated(IOMFBSwapIORequest *swap, bool complete)
 {
     fSwapTimeline->accounting.queue.drop(swap);
+    traceDrop(swap);
     const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
     const auto status = IOMobileFramebufferLegacy::dropSwap_gated(swap, complete);
     swapChanged_gated(id);
@@ -4321,6 +4353,7 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
 {
     const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
     fSwapTimeline->accounting.queue.aborted(swap, unsigned(state), current_thread());
+    traceDrop(swap);
     IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
     if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) != swap)
         swapChanged_gated(id);
@@ -4509,6 +4542,15 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
             tl.noteSubmit(*reply);
         }
         d->swapChanged_gated();
+        // The first frame after a rate change: WindowServer draws the next one, into the surface still on the panel, once this
+        // returns. The latch ends the wait (the sleep opens the gate); a GPU that hangs ends it at the fence wait's guard, once.
+        if (status == kIOReturnSuccess && submitted && tl.rateChanged) {
+            uint64_t deadline = 0;
+            nanoseconds_to_absolutetime(uint64_t(d->fGpuFenceWaitMs ? d->fGpuFenceWaitMs : 1000) * 1000000ull, &deadline);
+            if (d->waitForSwap_gated(reply && *reply ? *reply : submitted, gopswap::kSwapWaitCompleted,
+                                     mach_absolute_time() + deadline) == kIOReturnTimeout)
+                tl.rateChanged = false;
+        }
         return status;
     }, rec, client, out, &id);
 }
@@ -4532,6 +4574,8 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     bool on = at<uint32_t>(this, kSystemPowerState) && at<uint32_t>(this, kAPIPowerState);
     if (!on && fDisplayOn && fSwapTimeline)
         __atomic_store_n(&fSwapTimeline->bootCoverInterrupted, true, __ATOMIC_RELEASE);
+    if (!on && fSwapTimeline)
+        fSwapTimeline->rateChanged = false;   // the panel lets go of the frame, and a swap may wait for the next wake
     if (!on || on != fDisplayOn) {
         __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
         fTimedPhase.reset();
@@ -4551,7 +4595,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         else
             GOPLOG("display %s: Night Shift power notification failed (%#x)\n", on ? "on" : "off", status);
     }
-    if (fDirectEnabled && !on && !pausePresentation())
+    if (fDirectEnabled && !on && !pausePresentation(false, true))
         return kIOReturnIOError;
     if (fDpuPanel || fDirectEnabled) {
         if (!on) {
@@ -4645,17 +4689,19 @@ IOService *NativeGopDisplay::dpuService(bool now)
 // bounds the wait: 150 ms; from a 10 Hz dark rate, or behind a transaction still in flight, up to ~0.7 s), so the backlight
 // never lights a stretched frame; off only records it (the dark rate follows). Every
 // change is sent, whatever PianoDpu's state: it answers Unsupported at once when its idle refresh cannot run on this boot.
-void NativeGopDisplay::dpuIdleDisplay(bool on)
+// False: the display must stay dark (holdPanel).
+bool NativeGopDisplay::dpuIdleDisplay(bool on)
 {
     if (!fDpuIdle || !fDpuIdleDisplaySymbol)
-        return;
+        return true;
     IOService *dpu = dpuService(on);
     if (!dpu)
-        return;
+        return true;
     const IOReturn status = dpu->callPlatformFunction(fDpuIdleDisplaySymbol, false, reinterpret_cast<void *>(uintptr_t(on)), nullptr,
                                                       nullptr, nullptr);
     if (status == kIOReturnTimeout)
         GOPLOG("display on: PianoDpu's idle refresh was not back at 120 Hz within its wait; the backlight goes on anyway\n");
+    return status != kIOReturnNotReady;
 }
 
 // Every call: "piano-display-power" (PianoPolicy, PianoBacklight, PianoKeyboard read it), and on a change of it a property-change
@@ -5469,7 +5515,9 @@ uint32_t traceID(const void *surface)
 }
 }  // namespace
 
-void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptrace::Present &present) const
+// base: the surface offered. A base that latched has replaced the one before it: the last look at that one's writer, before its swap
+// completes and WindowServer gets it back.
+void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptrace::Present &present, const void *base) const
 {
     if (fExternal || fPhysical)
         return;   // the built-in display's ring
@@ -5477,7 +5525,14 @@ void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptra
               present.result | (present.latched && !present.cursorArmed ? 1u << 16 : 0u), present.latchUs);
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    gFlipTrace.record(present, gFlipTraceJob, ns);
+    auto &shownPage = fSwapTimeline->tracedPage;
+    const uint64_t page = base ? surfacePage(static_cast<const IOSurface *>(base)) : 0;
+    if (present.latched && (base || present.kind == gopcompose::fliptrace::Kind::boot)) {
+        gFlipTrace->replaced(shownPage ? surfaceWriter(shownPage) : 0);
+        shownPage = page;
+    }
+    present.wrote = page ? surfaceWriter(page) : 0;
+    gFlipTrace->record(present, gFlipTraceJob, ns);
 }
 
 // A frame offered to the DPU (surface) or the boot framebuffer asked back: dpuFlip's request after PianoDpu answered it, or the
@@ -5497,7 +5552,8 @@ void __attribute__((noinline)) NativeGopDisplay::traceFlip(const IOSurface *surf
     present.result = uint8_t(request.result < kPianoDpuFlipResults ? request.result : 0);
     present.latched = answered && request.result == kPianoDpuFlipShown;
     present.frameCovered = covered;
-    traceRecord(present);
+    present.fence = surface ? fSwapTimeline->acquiredFence : 0;
+    traceRecord(present, surface);
 }
 
 // A cursor request as PianoDpu answered it: the cursor alone, its frame with it (flipFrame), or the plane's removal.
@@ -5520,7 +5576,8 @@ void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCurso
     present.frameCovered = cursor.producerComplete;
     present.cursorArmed = armed;
     present.cursorHoldUs = holdUs;
-    traceRecord(present);
+    present.fence = cursor.flipFrame ? fSwapTimeline->acquiredFence : 0;
+    traceRecord(present, cursor.flipFrame ? cursor.frame.surface : nullptr);
 }
 
 // A direct request (the base from its leased producer, the cursor with it, or the shadow back): callDirect's after the call.
@@ -5545,7 +5602,19 @@ void __attribute__((noinline)) NativeGopDisplay::traceDirect(const PianoDpuDirec
     present.cursorHoldUs = holdUs;
     // callDirectFrame is reached only after directProducerReady and a lease certifying completion of this exact surface revision.
     present.frameCovered = request.flip.surface != nullptr;
-    traceRecord(present);
+    present.fence = request.flip.surface ? request.producer.issued : 0;
+    traceRecord(present, request.flip.surface);
+}
+
+// A swap that ends without a picture (dropped by the family or by this driver, cancelled): the next swap's line names it.
+void __attribute__((noinline)) NativeGopDisplay::traceDrop(IOMFBSwapIORequest *swap)
+{
+    if (!swap || fExternal || fPhysical)
+        return;
+    gopcompose::fliptrace::JobInfo &info = fSwapTimeline->traceDropped;
+    info.droppedID = at<uint32_t>(swap, kSwapID);
+    info.droppedBase = (at<uint8_t>(swap, kSwapLayers) & 1) ? traceID(at<IOSurface *>(swap, kSwapMainSurface)) : 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &info.droppedNs);
 }
 
 // The swap as WindowServer handed it over (program_hardware_gated, the family's gate): kept in the heap timeline until its job is
@@ -5554,7 +5623,8 @@ void __attribute__((noinline)) NativeGopDisplay::traceSwap(uint32_t swapID, cons
 {
     using namespace gopcompose;
     fliptrace::JobInfo &info = fSwapTimeline->traceInfo;
-    info = {};
+    info = fSwapTimeline->traceDropped;
+    fSwapTimeline->traceDropped = {};
     info.swapID = swapID;
     info.layers = uint8_t(layers.mask);
     info.ownID = (layers.mask & 1) ? traceID(layers.surface[0]) : 0;
@@ -5592,7 +5662,7 @@ void __attribute__((noinline)) NativeGopDisplay::traceComplete(const gopcompose:
         return;
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    gFlipTrace.complete(info, entry, ns);
+    gFlipTrace->complete(info, entry, ns);
 }
 
 int NativeGopDisplay::flipTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -5609,12 +5679,12 @@ int NativeGopDisplay::flipTraceSysctl(struct sysctl_oid *, void *, int, struct s
     auto *copy = reinterpret_cast<Entry *>(text + kTextBytes);
     // One read of the ring into the copy, under no lock (the writer never waits for a reader); the text is formatted from the copy.
     uint64_t first = 0;
-    const uint32_t n = gFlipTrace.snapshot(copy, kCapacity, &first);
+    const uint32_t n = gFlipTrace->snapshot(copy, kCapacity, &first);
     uint64_t counts[unsigned(Count::count)];
-    gFlipTrace.peek(counts);
+    gFlipTrace->peek(counts);
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    const size_t used = formatAll(text, kTextBytes, copy, n, first, __atomic_load_n(&gFlipTrace.total, __ATOMIC_ACQUIRE), ns, counts);
+    const size_t used = formatAll(text, kTextBytes, copy, n, first, __atomic_load_n(&gFlipTrace->total, __ATOMIC_ACQUIRE), ns, counts);
     const int err = SYSCTL_OUT(req, text, used + 1);
     IOFreeData(text, kTextBytes + kCopyBytes);
     return err;
@@ -5677,8 +5747,9 @@ bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(bool keepCursor)
 {
     if (!fDirectNeedsShadow)
         return true;
-    // Present the last complete shadow image. A reset, a seed check or a
-    // retained IOSurface gives no authority to reread the old producer.
+    // Present the boot framebuffer. The caller has just completed a picture
+    // there or cleared it (keepDirect, releasePanelSurface): nothing else
+    // draws it while direct frames are on the panel.
     PianoDpuDirectRequest request{};
     bool cursorVisible = false;
     if (callDirect(request, nullptr, keepCursor ? &cursorVisible : nullptr) != kPianoDpuFlipShown)
@@ -5697,6 +5768,107 @@ bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(bool keepCursor)
     fDirectAwaitingBase = true;
     fPanel = {};  // a subsequent partial copy needs a fresh shadow composition
     return true;
+}
+
+// PianoDpu ends the producer's lease and goes on scanning the frame. Its window retains and wires the surface until a later flush
+// has replaced it. Nothing is flushed, so there is no present to trace.
+bool __attribute__((noinline)) NativeGopDisplay::endDirectLease()
+{
+    if (!findFlipService())
+        return false;
+    PianoDpuDirectRequest request{};
+    request.flip.size = sizeof request;
+    request.flip.version = kPianoDpuDirectVersion;
+    const auto status = fDpu->callPlatformFunction(fDpuFlipSymbol, false, &request, reinterpret_cast<void *>(kPianoDpuFlipDirect),
+                                                   nullptr, reinterpret_cast<void *>(kPianoDpuFlipKeepFrame));
+    if (status == kIOReturnOffline)
+        markScaleTerminal();
+    return status == kIOReturnSuccess && request.flip.result == kPianoDpuFlipShown;
+}
+
+// The producer gets its lease back and its frame stays on the panel until the next one is ready, as any flipped surface does
+// (fPanel.flipped). A flush without an answer leaves it unknown which window the pipes read: no picture is known to be whole, so
+// the panel goes black then. False: the panel still needs the lease.
+bool __attribute__((noinline)) NativeGopDisplay::keepDirect(bool keepCursor)
+{
+    if (!fDirectNeedsShadow)
+        return true;
+    if (!endDirectLease()) {
+        clearScanout();
+        return restoreDirect(keepCursor);
+    }
+    fDirectNeedsShadow = false;
+    for (auto &entry : fSurfaceMaps) {
+        if (entry.surface && reinterpret_cast<OSObject *>(entry.surface) == fDirectSurface)
+            dropSurfaceMap(entry);
+    }
+    // fDirectSurface stays: runDirectJob knows by it a swap that draws this very surface again.
+    OSSafeReleaseNULL(fDirectLease);
+    fDirectAwaitingBase = false;
+    fPanel = {};
+    fPanel.flipped = true;
+    return true;
+}
+
+// A swap completes without its picture, so the surface on the panel goes back to its producer, which may draw it again. Its picture
+// is copied to the boot framebuffer while PianoDpu's window still holds it (after the lease: a decoder cannot import leased tiles).
+// Black when it cannot be read, or when the panel goes off (dark): a wake must not show the desktop of before.
+bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(bool keepCursor, bool dark)
+{
+    const bool direct = fDirectNeedsShadow;
+    if (direct && dark) {
+        clearScanout();
+        return restoreDirect(keepCursor);
+    }
+    if (!keepDirect(keepCursor))
+        return false;
+    if (!fPanel.flipped) {
+        // A copy or a composition is on the panel: black too, and the next frame draws all of it. WindowServer switches the display
+        // off once before its first frame: the picture of the start stays then (6 s without the logo otherwise, tablet 1, 2026-12-31).
+        if (dark && (fPanel.current || !fBootPixels)) {
+            clearScanout();
+            fPanel.current = false;
+        }
+        return true;
+    }
+    if (dark || !copyPanelPicture())
+        clearScanout();
+    if (!keepCursor && !clearCursorPlane())
+        return false;
+    bool cursorVisible = false;
+    if (!dpuFlip(nullptr, &fSwapTimeline->fallbackFlip, false, keepCursor ? &cursorVisible : nullptr))
+        return false;
+    if (keepCursor && !cursorVisible) {
+        fCursorPlaneShown = false;
+        invalidateCursorHoldImage();
+    }
+    fPanel = {};
+    fDirectAwaitingBase |= direct;
+    return true;
+}
+
+// The frame on the panel, as rows in the boot framebuffer. True too when the boot framebuffer itself is on the panel.
+bool __attribute__((noinline)) NativeGopDisplay::copyPanelPicture()
+{
+    if (!findFlipService())
+        return false;
+    PianoDpuScanoutRequest read{copyBootArtwork, this, ENXIO, decodeBootArtwork};
+    fCopyAnyPicture = true;
+    const auto status = fDpu->callPlatformFunction(kPianoDpuScanoutFunction, false, &read, nullptr, nullptr, nullptr);
+    fCopyAnyPicture = false;
+    if (status == kIOReturnSuccess && !read.error)
+        return true;
+    static unsigned failures;
+    if (++failures <= 8 || failures % 100 == 0)
+        GOPLOG("the last frame could not be copied (%#x, error %d): the panel is black until the next one (%u so far)\n", status,
+               int(read.error), failures);
+    return false;
+}
+
+void __attribute__((noinline)) NativeGopDisplay::clearScanout()
+{
+    memset(fScanout, 0, size_t(fVideo.v_rowBytes) * fVideo.v_height);
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 bool NativeGopDisplay::directLeaseCurrent()
@@ -5838,7 +6010,7 @@ NativeGopDisplay::ScaledResult NativeGopDisplay::runScaledJob(const Job &job)
         }
         return ScaledResult::fallback;
     };
-    if (!restoreDirect()) return ScaledResult::retry;
+    if (!keepDirect()) return ScaledResult::retry;
     const uint32_t stride = pianodpu::overlay::scaledStride(size);
     const uint32_t prepared = callScaler(size, stride, kPianoDpuScalePrepare);
     if (prepared == kPianoDpuFlipPaused || prepared == kPianoDpuFlipIndeterminate)
@@ -5896,13 +6068,15 @@ NativeGopDisplay::ScaledResult NativeGopDisplay::runScaledJob(const Job &job)
 
 // Wait for the worker to park, including any direct-to-shadow handoff.
 // The worker never needs a family swap completion to answer this request.
-bool NativeGopDisplay::pausePresentation(bool keepParkedOnFailure)
+// The frame on the panel stays there, black when the panel goes off (dark).
+bool NativeGopDisplay::pausePresentation(bool keepParkedOnFailure, bool dark)
 {
     if (!fCopyLock)
         return false;
     IOLockLock(fCopyLock);
     fDirectBarrier = true;
     fDirectBarrierDone = false;
+    fDirectBarrierDark = dark;
     fCapture.invalidate();
     IOLockWakeup(fCopyLock, &fSlot, true);
     uint64_t deadline;
@@ -5927,10 +6101,10 @@ void NativeGopDisplay::resumePresentation()
 }
 
 // The splash again from the current layers. Its Job stays out of jobDoneAction's frame.
-void NativeGopDisplay::queueScanoutRepair()
+void NativeGopDisplay::queueScanoutRepair(bool always)
 {
     Job repair;
-    if (fPipe.forcedRefreshJob(&repair) && gopgpu::needsRepair(fScanoutMap, true)) {
+    if (fPipe.forcedRefreshJob(&repair) && (gopgpu::needsRepair(fScanoutMap, true) || always)) {
         repair.gpuRepair = true;
         queueRefresh(repair);
     }
@@ -5957,16 +6131,22 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
         display->disconnectMode(gopmodes::Presentation::quarantined);
     if (wake) {
         display->darkIdleLit();   // piano-dark-idle: the drivers back at their lit state before the backlight
-        display->dpuIdleDisplay(true);   // PianoDpu's idle refresh learns the display is on: the panel back at 120 Hz before the backlight
-        const IOReturn restored = display->restoreDynamicMode();
+        const bool redraw = display->fPanelHeld;
+        display->fPanelHeld = false;
+        const bool verified = display->dpuIdleDisplay(true);   // PianoDpu's idle refresh learns the display is on: back at 120 Hz before the backlight
+        if (!verified)
+            display->holdPanel();
+        const IOReturn restored = verified ? display->restoreDynamicMode() : kIOReturnSuccess;
         if (restored != kIOReturnSuccess)
             IOLog("NativeGopDisplay%s: deferred display mode restore failed (%#x)\n", display->logTag(), restored);
-        if (display->presentationOnline()) {
+        if (display->presentationOnline() && !display->fPanelHeld) {   // neither rate change left it held
             display->publishDisplayPower(true);
             if (display->fModeGateAttached)
                 display->fModeGate->commandWakeup(&display->fPanelPower, false);
             if (display->fBacklightCallout)
                 display->backlightCallout(true);
+            if (redraw)   // a frame offered while the flips were held went to the boot framebuffer, not to the panel
+                display->queueScanoutRepair(true);
             if (!done)
                 display->swap_begin_gated();
         }
@@ -6647,17 +6827,10 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             fPanel.current = false;   // the next job composes the whole panel
             fUnfinishedJobs++;
             if (fPanel.flipped) {     // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
-                auto &request = fSwapTimeline->fallbackFlip;
-                request = {};
-                bool cursorVisible = false;
-                dpuFlip(nullptr, &request, false, keepCursor ? &cursorVisible : nullptr);
-                if (keepCursor && !cursorVisible) {
-                    fCursorPlaneShown = false;
-                    invalidateCursorHoldImage();
-                }
+                releasePanelSurface(keepCursor);
                 fPanel.flipped = false;
                 fPanel.cursor = Rect();
-                GOPLOG("flip mode: the boot framebuffer (an older frame) is back until the GPU finishes the frame\n");
+                GOPLOG("flip mode: a copy of the last frame is on the panel until the GPU finishes the next one\n");
             }
             static unsigned undrawn;
             if (++undrawn <= 8 || undrawn % 100 == 0)
@@ -6687,6 +6860,39 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         coverBootSwap(job, static_cast<IOSurface *>(const_cast<void *>(job.base)), covered))
         return true;
     return drawJob(job, covered, flipped, shown);
+}
+
+// The tiles of the frame did not decode: PianoDpu took it off the panel again, the frame before it is back. A job that writes the
+// surface and came after the fence this frame was judged finished by explains that: the frame is whole once that job is done, and is
+// offered again then. The swap stays open meanwhile, so the frame before it keeps its surface. Without such a job it is not known
+// when the frame is whole: false, and the caller composes it.
+bool __attribute__((noinline)) NativeGopDisplay::flipOnceWhole(const Job &job, IOSurface *base, PianoDpuFlipRequest &request)
+{
+    auto &state = *fSwapTimeline;
+    while (request.result == kPianoDpuFlipFault && job.surfaceAcquire && job.fenceSequence) {
+        NativeAdrenoSurfaceFenceReply reply = {};
+        const uint32_t answer = querySurfaceFence(base, reply);
+        if (answer != NativeAdrenoSurfaceFenceAnswerDiscarded &&
+            (answer != NativeAdrenoSurfaceFenceAnswerReply || !reply.matched || reply.writer <= state.acquiredFence))
+            return false;
+        bool answered = false;
+        if (answer == NativeAdrenoSurfaceFenceAnswerDiscarded ||
+            !waitGpuFence(reply.writer, &answered, mach_absolute_time(), true) || surfaceDiscarded(job)) {
+            state.frameHeld = true;   // known not to be whole: neither shown nor composed, the job asks for its fence again
+            return false;
+        }
+        static unsigned late;
+        if (++late <= 8 || late % 100 == 0)
+            GOPLOG("swap %u was offered at fence %llu, its surface was still written by %llu: offered again (%u so far)\n",
+                   gFlipTraceJob.swapID, state.acquiredFence, reply.writer, late);
+        state.acquiredFence = reply.writer;
+        state.fenceObservedUs = ticketNowUs();
+        if (dpuFlip(base, &request, true))
+            return true;
+        if (state.frameHeld)
+            return false;
+    }
+    return false;
 }
 
 bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool *shown)
@@ -6751,7 +6957,8 @@ bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool
     if (plan.tryFlip && !frameCovered && !flipWithheld)
         __atomic_add_fetch(&gFlipWithheldUncovered, 1, __ATOMIC_RELAXED);
     // An uncovered swap is still being written: compose it into the boot framebuffer instead of scanning its live IOSurface.
-    if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered)) {
+    if (plan.tryFlip && frameCovered &&
+        (dpuFlip(base, &request, frameCovered) || (!job.refresh && flipOnceWhole(job, base, request)))) {
         *flipped = true;
         ++fFlips;
         if (!job.refresh)
@@ -6919,12 +7126,12 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     using namespace gopdirect;
     const uint64_t closed = __atomic_load_n(&fDirectClosedThrough, __ATOMIC_ACQUIRE);
     if (closed && job.serial <= closed)
-        return restoreDirect();
+        return keepDirect();
     if (job.refresh) {
         return fDirectNeedsShadow || fDirectAwaitingBase || (closed && fDirectLastAttempt <= closed) || runOrdinaryFallback(job, retired, covered, flipped, shown, deferFence);
     }
     if (fDirectNeedsShadow && job.fenced && !retired && cursorCanOutliveBase(job))
-        return restoreDirect(true) && leaveDirectUndrawn(job, covered);
+        return releasePanelSurface(true) && leaveDirectUndrawn(job, covered);
     if (fDirectAwaitingBase && !(job.scanoutChanged & 1u))
         return true;
 
@@ -6936,7 +7143,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     if (ready && surfaceDiscarded(job)) {
         fSwapTimeline->acquiredFence = NativeAdrenoSurfaceFenceNever;
         if (fDirectNeedsShadow)
-            return restoreDirect() && leaveDirectUndrawn(job, false);
+            return releasePanelSurface() && leaveDirectUndrawn(job, false);
         fDirectAwaitingBase = false;
         return runOrdinaryFallback(job, false, false, flipped, shown, false);
     }
@@ -6957,7 +7164,9 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     auto *memory = base ? ioSurfaceMemory(base) : nullptr;
     const bool sameBacking = fDirectSurface && base &&
         (reinterpret_cast<OSObject *>(base) == fDirectSurface || memory == fDirectBacking);
-    if (sameBacking && (job.scanoutChanged & 1u) && !restoreDirect())
+    // The surface on the panel was drawn again in place. A lease needs a window of its own: it is shown again as an ordinary frame.
+    const bool again = sameBacking && (job.scanoutChanged & 1u);
+    if (again && !keepDirect())
         return false;
     if (fDirectNeedsShadow && !unsupported && !stale && ready) {
         const auto scaled = runScaledJob(job);
@@ -7116,17 +7325,17 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
         __atomic_add_fetch(&fDirectFallbacks, 1, __ATOMIC_RELAXED);
         return false;
     };
-    if (!cover.enabled && job.serial != fDirectLastAttempt && tryDirect()) {
+    if (!cover.enabled && !again && job.serial != fDirectLastAttempt && tryDirect()) {
         if (wasCovering)
             __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
         return true;
     }
 
     // The DPU may still lease this very frame. Importing its UBWC tiles for composition can then wait for the
-    // shadow that composition would submit. Use the last complete shadow first, including on a retry of this serial
-    // (tryDirect runs once and restoreDirect uses a separate request).
+    // shadow that composition would submit. The lease ends first, including on a retry of this serial
+    // (tryDirect runs once and the return uses a separate request).
     if (fDirectNeedsShadow && fSwapTimeline->direct.flip.result == kPianoDpuFlipIndeterminate)
-        return restoreDirect() && leaveDirectUndrawn(job, covered);
+        return releasePanelSurface() && leaveDirectUndrawn(job, covered);
 
     // Outside a direct handoff the normal flip, hardware cursor and copy
     // paths own the frame. A live direct window has to retire through shadow.
@@ -7137,7 +7346,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     // An unsupported slot, stale backing or failed producer can only keep a
     // known image. Never read the previous direct allocation as a recovery source.
     if (unsupported || stale || !ready || updateRefusal == Reason::lease) {
-        if (!restoreDirect())
+        if (!releasePanelSurface())
             return false;
         // The swap's own frame, late or written again: the retry reads it once its fence has passed.
         return (!stale && (!job.fenced || retired)) || leaveDirectUndrawn(job, covered);
@@ -7145,7 +7354,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     return [&]() __attribute__((noinline)) {
         gopcompose::Overlay overlay;
         if (cursor && !overlayOf(cursor, job.x1, job.y1, &overlay, job.cursor))
-            return restoreDirect();
+            return releasePanelSurface();
         const auto width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
         const auto whole = gopcompose::panelRect(width, height);
         const auto onPanel = gopcompose::overlayOnPanel(overlay, width, height);
@@ -7171,7 +7380,8 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
             fDirectShadowSerial = job.serial;
             return ShadowResult::complete;
         }, [&] {
-            return restoreDirect() && (fDirectShadowSerial != job.serial || restoreScaled());
+            // Only a completed composition is a picture to show.
+            return fDirectShadowSerial == job.serial ? restoreDirect() && restoreScaled() : releasePanelSurface();
         }, [&] {
             fDirectAwaitingBase = false;
             gopcompose::commitJob(fPanel, plan, false, onPanel);
@@ -7204,9 +7414,7 @@ bool NativeGopDisplay::leaveDirectUndrawn(const Job &job, bool covered)
 bool NativeGopDisplay::skipChangedFrame(const Job &job)
 {
     // Retire the previous panel fetch before releasing the serial.
-    if (fDirectNeedsShadow && !restoreDirect()) return false;
-    if (!clearCursorPlane() || !restoreScaled()) return false;
-    if (fPanel.flipped && !dpuFlip(nullptr, &fSwapTimeline->fallbackFlip)) return false;
+    if (!releasePanelSurface() || !clearCursorPlane() || !restoreScaled()) return false;
     fPanel = {};
     leaveUndrawn(job);
     return true;
@@ -7222,8 +7430,7 @@ bool NativeGopDisplay::runVideoJob(const Job &job, bool covered, bool &shown)
     if ((job.refresh ? !panelFenceReady() : job.fenced && !covered) || (job.underlay.surface && !job.underlay.ready) ||
         (fDirectEnabled && !directSourcesCurrent(job)))
         return skipChangedFrame(job);
-    if (fDirectNeedsShadow && !restoreDirect()) return false;
-    if (!clearCursorPlane()) return false;
+    if (!keepDirect() || !clearCursorPlane()) return false;
 
     auto *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
     auto *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
@@ -7281,27 +7488,43 @@ bool NativeGopDisplay::gpuFence(uint32_t *fence, pianodisplay::Fence *direct)
 // Ask by the first byte of the retained IOSurface's backing, without taking the GPU's gate. The copy worker asks before the frame's
 // flip or copy, so nobody may have wired a new surface yet, and XNU panics on a physical lookup in unwired memory. The worker holds no
 // lock here: a first prepare can block.
-uint32_t NativeGopDisplay::querySurfaceFence(const IOSurface *surface, NativeAdrenoSurfaceFenceReply &reply)
+uint64_t NativeGopDisplay::surfacePage(const IOSurface *surface)
 {
-    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
-    const OSSymbol *symbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
     auto *memory = surface ? ioSurfaceMemory(surface) : nullptr;
-    if (!gpu || !symbol || !memory)
-        return NativeAdrenoSurfaceFenceAnswerNoPage;
+    if (!memory)
+        return 0;
     // A physical lookup only reads: prepare kIODirectionOut (the read direction). An own-direction prepare (kIODirectionNone: InOut
     // for an IOSurface) is refused with XNU's "prepared read only" report while another holder (a kept map) has the memory prepared
     // read-only; kIODirectionOut is accepted then, and wires the memory read-only itself when nobody holds it. complete() names the
     // same direction.
     if (memory->prepare(kIODirectionOut) != kIOReturnSuccess)
-        return NativeAdrenoSurfaceFenceAnswerNoPage;
+        return 0;
     IOByteCount length = 0;
-    uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
+    const uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
     memory->complete(kIODirectionOut);
+    return firstPa;
+}
+
+uint32_t NativeGopDisplay::querySurfaceFence(const IOSurface *surface, NativeAdrenoSurfaceFenceReply &reply)
+{
+    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    const OSSymbol *symbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
+    uint64_t firstPa = gpu && symbol ? surfacePage(surface) : 0;
     if (!firstPa)
         return NativeAdrenoSurfaceFenceAnswerNoPage;
     const IOReturn status = gpu->callPlatformFunction(symbol, false, &firstPa, &reply, nullptr, nullptr);
     return status == kIOReturnSuccess ? NativeAdrenoSurfaceFenceAnswerReply
          : status == NativeAdrenoAbiFenceDiscarded ? NativeAdrenoSurfaceFenceAnswerDiscarded : NativeAdrenoSurfaceFenceAnswerNotReady;
+}
+
+// The newest job that writes the surface of this page: known from its submit on, before the GPU has run it. 0: not known.
+uint64_t NativeGopDisplay::surfaceWriter(uint64_t page) const
+{
+    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    const OSSymbol *symbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
+    NativeAdrenoSurfaceFenceReply reply = {};
+    return gpu && symbol && gpu->callPlatformFunction(symbol, false, &page, &reply, nullptr, nullptr) == kIOReturnSuccess &&
+        reply.matched ? reply.writer : 0;
 }
 
 // A recovery gave up the job that wrote the surface. Its fence passes like any other, so ask after the wait.
@@ -7574,7 +7797,7 @@ void NativeGopDisplay::showWaitingCursor()
             }
             work.endCursor(false, true);
             signal = state.flight.finishCursor(move.serial, {true, 0, fRelbufInfoLatch,
-                __atomic_load_n(&gFlipTrace.lastSwapEntry, __ATOMIC_ACQUIRE)});
+                __atomic_load_n(&gFlipTrace->lastSwapEntry, __ATOMIC_ACQUIRE)});
             IOLockUnlock(fCopyLock);
             releaseJob(state.removedMove);
             state.removedMove = {};
@@ -7812,10 +8035,18 @@ void NativeGopDisplay::copyLoop()
                 IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
                 continue;
             }
+            const bool dark = fDirectBarrierDark;
             if (fShotEnabled)
                 fCapture.beginWrite();
             IOLockUnlock(fCopyLock);
-            const bool ready = restoreDirect();
+            // The panel keeps the frame itself, no copy of it: a copy needs the GPU client to decode the tiles in time, and when it
+            // fails the panel is black until the next frame (with the copy, 7 of 13 changes were: tablet 1, 2026-12-31, W-457).
+            // PianoDpu's window holds the surface until a later flush has replaced it. WindowServer draws its first frame into
+            // another one, its second into this one: swap_submit holds it back until the first is shown (noteRateChange).
+            const bool released = dark ? releasePanelSurface(false, true) : keepDirect();
+            const bool ready = released || !fDirectNeedsShadow;   // the lease has to end, a late flip is PianoDpu's to settle
+            if (ready)
+                clearCursorPlane();   // the mode change hides it
             IOLockLock(fCopyLock);
             if (fShotEnabled)
                 fCapture.finishWrite();
@@ -7849,7 +8080,7 @@ void NativeGopDisplay::copyLoop()
                 continue;
             }
             // A writer, producer exit or reset may arrive without a swap.
-            // Release only after the worker confirms the return to shadow.
+            // PianoDpu then holds the frame on the panel by itself.
             uint64_t deadline;
             clock_interval_to_deadline(16, kMillisecondScale, &deadline);
             if (IOLockSleepDeadline(fCopyLock, &fSlot, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
@@ -7861,7 +8092,7 @@ void NativeGopDisplay::copyLoop()
                     if (fShotEnabled)
                         fCapture.beginWrite();
                     IOLockUnlock(fCopyLock);
-                    restoreDirect();
+                    keepDirect();
                     IOLockLock(fCopyLock);
                     if (fShotEnabled)
                         fCapture.finishWrite();
@@ -7938,6 +8169,12 @@ void NativeGopDisplay::copyLoop()
             const bool finished = runJob(job, retired, covered, &flipped, &drawn);
             settled = finished || (!job.scaledWidth && !fScaledPixels && !fSwapTimeline->frameHeld);
         }
+        // WindowServer's first frame is on the panel and the boot cover is over. From here every way back to the boot framebuffer,
+        // PianoDpu's own reverts included, finds black or a later picture there, never the one of the start.
+        if (flipped && fBootPixels && !fPhysical && !fExternal && !fSwapTimeline->bootCover.enabled) {
+            clearScanout();
+            fBootPixels = false;
+        }
         fSwapTimeline->fenceObservedUs = 0;
         IOLockLock(fCopyLock);
         if (fShotEnabled)
@@ -7991,7 +8228,7 @@ void NativeGopDisplay::copyLoop()
         const bool observed = fPhysical ? flipped : (job.onlyCursorPosition() || shown);
         if (!fPhysical && signal)
             fSwapTimeline->flight.finish(done, {observed, flipped ? fFrameInfoFlipTime : 0,
-                observed && fRelbufInfo ? fRelbufInfoLatch : 0, __atomic_load_n(&gFlipTrace.lastSwapEntry, __ATOMIC_ACQUIRE)});
+                observed && fRelbufInfo ? fRelbufInfoLatch : 0, __atomic_load_n(&gFlipTrace->lastSwapEntry, __ATOMIC_ACQUIRE)});
         IOLockUnlock(fCopyLock);
         traceShown(fSwapTimeline->shown.settled(job.kind == Job::kFull, job.refresh, job.overlayChanged, drawn || flipped, flipped));
         releaseJob(job);
@@ -8008,7 +8245,7 @@ void NativeGopDisplay::copyLoop()
     clearCursorPlane();
     dropDecoded();
     if (fDirectEnabled) {
-        restoreDirect();
+        releasePanelSurface(false, true);
         // PianoDpu still holds the wired backing if scanout is indeterminate.
         OSSafeReleaseNULL(fDirectSurface);
         OSSafeReleaseNULL(fDirectLease);
@@ -8104,7 +8341,7 @@ int NativeGopDisplay::copyBootArtwork(void *context, const OSObject *surface, IO
 {
     auto *display = static_cast<NativeGopDisplay *>(context);
     if (!surface)
-        return ENXIO;
+        return display->fCopyAnyPicture ? 0 : ENXIO;   // the boot framebuffer is on the panel already
     const auto *iosurface = reinterpret_cast<const IOSurface *>(surface);
     const uint32_t format = ioSurfacePixelFormat(iosurface);
     if ((format != gopcompose::kFormatBGRA && format != gopcompose::kFormatBGRALossless) ||
@@ -8121,7 +8358,8 @@ int NativeGopDisplay::saveBootArtwork(IOMemoryMap *map, uint64_t offset, uint32_
         return ENXIO;
     const auto *pixels = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + offset;
     const bool cached = (map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache;
-    if (bootPicture({pixels, stride, width, height, gopcompose::kFormatBGRA}, cached) != gopbootcover::Picture::artwork)
+    if (!fCopyAnyPicture &&
+        bootPicture({pixels, stride, width, height, gopcompose::kFormatBGRA}, cached) != gopbootcover::Picture::artwork)
         return ENOENT;
     for (uint32_t y = 0; y < height; ++y) {
         const auto *row = pixels + uint64_t(y) * stride;
@@ -9672,17 +9910,21 @@ IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttri
     return 1;
 }
 
+uint32_t NativeGopDisplay::chosenTimingID() const
+{
+    if (fPhysical)
+        return fDpMode.generation && fDpMode.timingId ? fDpMode.timingId : pianodp::kFirstExternalTimingId;
+    return fDynamicRefresh ? gopmodes::kTimings[__atomic_load_n(&fChosenMode, __ATOMIC_RELAXED)].id : kTimingID;
+}
+
 IOReturn NativeGopDisplay::publishInitialMode()
 {
     at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
     at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
     setProperty("DisplayWidth", fVideo.v_width, 32);
     setProperty("DisplayHeight", fVideo.v_height, 32);
-    uint32_t modeId = kTimingID;
-    if (fPhysical)
-        modeId = fDpMode.generation && fDpMode.timingId ? fDpMode.timingId : pianodp::kFirstExternalTimingId;
     const bool modePublished = fDynamicRefresh ? setProperty(fModeIDKey, fModeIDs->getObject(0)) :
-        setProperty("DPTimingModeId", modeId, 32);
+        setProperty("DPTimingModeId", chosenTimingID(), 32);
     if (!modePublished && (fDpuModeHz || fPhysical))
         return kIOReturnNoResources;
     if (fDpuNightShift)
@@ -9780,6 +10022,7 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
             return kIOReturnOffline;
         if (gopmodes::kTimings[index].hz != fRefreshHz)
             commitDynamicMode(index);
+        __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }
 
@@ -9789,7 +10032,7 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
         // WindowServer restores its saved mode before API power-on. Selecting
         // the already verified rate also cancels an older deferred selection.
         if (fNativeModes && gopmodes::kTimings[index].hz == fRefreshHz) {
-            fPendingDynamicMode = gopmodes::kMaxTimings;
+            __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
             return kIOReturnSuccess;
         }
         // Before the first power notification, the verified boot scanout is
@@ -9804,7 +10047,8 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
         // completion commit the latest request before lighting the backlight.
         // Waiting here returns NotReady after 5 s, which WindowServer aborts on.
         if (fNativeModes) {
-            fPendingDynamicMode = index;
+            __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
+            setProperty("PianoRefreshRefused", uint64_t(0), 32);
             return kIOReturnSuccess;
         }
         if (fModeGate->commandSleep(&fPanelPower, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
@@ -9834,15 +10078,28 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
     __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
     fTimedPhase.reset();
     const unsigned previousHz = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
+    bool held = false;
+    __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
     const IOReturn result = gopmodes::switchMode(index, previousHz, IOReturn(kIOReturnSuccess), IOReturn(kIOReturnAborted),
-        IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz](unsigned hz, unsigned &verified) {
+        IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz, &held](unsigned hz, unsigned &verified) {
             pianodpu::modes::ModeCall call{.runtime = true, .previousHz = previousHz};
             const IOReturn status = setPianoDpuMode(hz, verified, &call);
+            held = call.held;
             return status == kIOReturnBusy ? IOReturn(kIOReturnNotReady) : status;
         }, [this](unsigned selected) { commitDynamicMode(selected); },
         [this](gopmodes::Presentation state) { disconnectMode(state); }, fNativeModes);
+    __atomic_store_n(&fChosenMode, gopmodes::indexOf(__atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED)), __ATOMIC_RELAXED);
+    if (fNativeModes) {
+        // For piano-panel-rate and Piano Monitor: the rate the panel runs, and the asked one it could not take (0: none).
+        const unsigned asked = gopmodes::kTimings[index].hz, now = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
+        const unsigned refused = asked == now ? 0 : asked;
+        setProperty("PianoRefreshHz", now, 32);
+        setProperty("PianoRefreshRefused", refused, 32);
+        if (refused) IOLog("NativeGopDisplay: the panel stays at %u Hz: %u Hz refused (PianoDpu's log has the reason)\n", now, refused);
+    }
     if (presentationOnline()) {
-        if (rearmVblank && vblankReady()) vblankArm(true);
+        if (held) holdPanel();   // the old rate is wanted again, and is still to be verified
+        else if (rearmVblank && vblankReady()) vblankArm(true);
         resumePresentation();
     }
     return result;
@@ -9852,13 +10109,11 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
 // deferred selection is serialized with every selector without another wait.
 IOReturn NativeGopDisplay::restoreDynamicMode()
 {
-    if (fPendingDynamicMode == gopmodes::kMaxTimings)
+    if (!fNativeModes || gopmodes::kTimings[fChosenMode].hz == fRefreshHz)
         return kIOReturnSuccess;
-    const unsigned index = fPendingDynamicMode;
-    fPendingDynamicMode = gopmodes::kMaxTimings;
     if (fModeClosing || isInactive() || !presentationOnline())
         return kIOReturnOffline;
-    return applyDynamicMode(index);
+    return applyDynamicMode(fChosenMode);
 }
 
 void NativeGopDisplay::closeModes()
@@ -9869,6 +10124,24 @@ void NativeGopDisplay::closeModes()
     fModeGate->commandWakeup(&fSwapTimeline, false);
     fModeGate->commandWakeup(&fModeActive, false);
     fModeGate->commandWakeup(&fPanelPower, false);
+}
+
+// PianoDpu could verify neither a new rate nor the old one and holds the flips. The display goes dark but stays attached, and the panel's
+// wake is asked for again: it writes the timing and checks it as at a start (PianoDpu's recoverTiming), and a pass ends as every wake does.
+// A refusal leaves the display as after a wake that was not sent: dark, and the next display-on asks again. This one request is made here
+// because the power key cannot make it: with a dark display PianoPolicy asks for a wake, and to macOS the display is on.
+void NativeGopDisplay::holdPanel()
+{
+    GOPLOG("no refresh rate is verified: the display goes dark and the panel's wake is asked for again\n");
+    fPanelHeld = true;
+    publishDisplayPower(false);
+    if (fBacklightCallout)
+        backlightCallout(false);
+    IOLockLock(fCopyLock);
+    fPanelNeedsWake = fPanelNeedsFull = true;
+    fPanelPower.hold();
+    IOLockWakeup(fCopyLock, &fSlot, true);
+    IOLockUnlock(fCopyLock);
 }
 
 void NativeGopDisplay::disconnectMode(gopmodes::Presentation state)
@@ -9902,6 +10175,8 @@ void NativeGopDisplay::commitDynamicMode(unsigned index)
     // both replacements and the work-loop gate covers the timer and slot 423.
     const unsigned hz = gopmodes::kTimings[index].hz;
     endScanout(__atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), fExternal);
+    if (!fExternal && (!fPowerPublished || fPowerPublishedOn))
+        fSwapTimeline->noteRateChange();
     __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
     fTimedPhase.reset();
     runPropertyAction([](OSObject *owner, void *value, void *, void *, void *) {
@@ -10098,6 +10373,17 @@ IOReturn NativeGopDisplay::set_block(task *, unsigned int first, unsigned int se
 IOReturn NativeGopDisplay::get_block(task *, unsigned int first, unsigned int second, unsigned long long const *,
                                      unsigned int scalarCount, unsigned char *payload, unsigned long payloadLen) const
 {
+    if (first == gopmodes::kOutModeBlock) {
+        // WindowServer asks at each display-on, before the panel is lit (update_power_state_locked [binary, 26C91]). Told the mode it
+        // has, it sets none. Unanswered, it sets the preferred one (120 Hz) and goes on showing the user's choice.
+        if (!payload || payloadLen < gopmodes::kOutModeSize)
+            return kIOReturnBadArgument;
+        if (!fPhysical && !presentationOnline())
+            return kIOReturnOffline;
+        const uint32_t words[gopmodes::kOutModeSize / 4] = {0, kColorID, chosenTimingID()};
+        memcpy(payload, words, sizeof words);
+        return kIOReturnSuccess;
+    }
     const gopblock::Gate g = gopblock::gate(fDpuPcc, first, second, scalarCount, payloadLen, payload != nullptr);
     if (g.badArgument)
         return kIOReturnBadArgument;

@@ -9,6 +9,7 @@ import json
 import lzma
 import os
 from pathlib import Path
+import plistlib
 import runpy
 import shutil
 import struct
@@ -450,6 +451,47 @@ class StageSystemTest(unittest.TestCase):
         self.assertEqual(calls[0], ['/sbin/fsck_msdos', '-y', '/dev/rdisk0s35'])
         self.assertEqual(calls[1], ['/sbin/mount_msdos', '-o', 'nobrowse', '/dev/disk0s35', str(self.root / 'mnt-esp')])
 
+    def test_04b_boot_partition_is_found_without_diskutil(self):
+        """W-467: storagekitd lost a disk notification at an early boot, diskutil never answered, the update stood still."""
+        media = [{'IORegistryEntryName': 'Xiaomi UFS 4.0 EFI Media', 'BSD Name': 'disk0', 'Content': 'GUID_partition_scheme'},
+                 {'IORegistryEntryName': 'EFI System Partition', 'BSD Name': 'disk0s1',
+                  'Content': 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'},
+                 {'IORegistryEntryName': 'PIANOESP', 'BSD Name': 'disk5s9', 'Content': 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7'},
+                 {'IORegistryEntryName': 'esp', 'Content': ''},
+                 {'IORegistryEntryName': 'Macintosh HD', 'BSD Name': 'disk4s1', 'Content': '41504653-0000-11AA-AA11-00306543ECAC'}]
+
+        def answer(raw, rc=0):
+            def run(cmd, **kw):
+                self.assertEqual(cmd[0], '/usr/sbin/ioreg')
+                self.assertTrue(kw['timeout'])
+                if rc:
+                    raise subprocess.CalledProcessError(rc, cmd)
+                return subprocess.CompletedProcess(cmd, 0, raw)
+            return mock.patch.object(stage_system.subprocess, 'run', side_effect=run)
+
+        with answer(plistlib.dumps(media)):
+            self.assertEqual(stage_system._find_macos_esp_device(), ['disk0s1', 'disk5s9'])
+        for raw, rc in ((b'', 0), (b'<plist', 0), (b'', 1)):
+            with answer(raw, rc):
+                self.assertEqual(stage_system._find_macos_esp_device(), [])
+
+        text = TOOL.read_text()
+        function = text[text.index('esp_partitions() {'):]
+        function = function[:function.index('\n}\n') + 3]
+        fakes = self.root / 'bin-ioreg'
+        fakes.mkdir()
+        listing = '\n'.join(
+            f'+-o {m["IORegistryEntryName"]}{at}  <class IOMedia, id 0x1000001ba, registered, matched, active, busy 0 (0 ms), retain 9>\n'
+            '    {\n' + ''.join(f'      "{key}" = "{m[key]}"\n' for key in keys if key in m) + '    }\n'
+            for m, at, keys in zip(media, ('', '@1', '@9', '@3', '@1'), (('Content', 'BSD Name'), ('BSD Name', 'Content')) * 3))
+        (fakes / 'ioreg').write_text(f"#!/bin/sh\ncat <<'EOT'\n{listing}EOT\n")
+        (fakes / 'diskutil').write_text('#!/bin/sh\nsleep 600\n')
+        for fake in fakes.iterdir():
+            fake.chmod(0o755)
+        found = subprocess.run(['sh', '-c', function + 'esp_partitions'], capture_output=True, text=True, timeout=20,
+                               env={**os.environ, 'PATH': f'{fakes}:/usr/bin:/bin'})
+        self.assertEqual(found.stdout.split(), ['disk0s1', 'disk5s9'], found.stderr)
+
     def _compile_esp_fat_tool(self, dest_path):
         dest_path = Path(dest_path)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -750,6 +792,13 @@ class StageSystemTest(unittest.TestCase):
         asked, slept = self.staged_uefi(5, self.module_of)
         self.assertEqual([url for url, _ in asked], [f'https://raw.githubusercontent.com/o/r/c/{i}' for i in range(5)])
         self.assertEqual(slept, 0)
+
+    def test_11_a_module_at_a_commit_also_comes_from_jsdelivr(self):
+        commit = 'a1501e0c2e642d6ac0d8f52c85a7a1c9c0b0f3d1'
+        url = f'https://raw.githubusercontent.com/o/r/{commit}/dir/m.efi'
+        self.assertEqual([u for u in stage_system.mirror_urls(url, allow_mirrors=True) if 'fastly' in u],
+                         [f'https://fastly.jsdelivr.net/gh/o/r@{commit}/dir/m.efi'])
+        self.assertFalse([u for u in stage_system.mirror_urls(stage_system.RAW_MAIN_VERSION, allow_mirrors=True) if 'jsdelivr' in u])
 
     def test_07_install_sh_closes_fd9_lock_before_background_housekeeping(self):
         """W-402 regression: tooling/userland/install.sh must close FD 9 (install.lock) and reset signal traps

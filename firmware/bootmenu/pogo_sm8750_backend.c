@@ -145,6 +145,8 @@ static bool sample(void *context, bool *status_high, bool *frame_ready)
         return false;
     b->poll_since = now_us(b);
     b->poll_budget = true;
+    if (b->keyboard.attached && !b->cover_us)
+        b->cover_us = b->poll_since;
     *status_high = (read32(b, gpio(pins[STATUS], GPIO_IO)) & GPIO_INPUT) != 0;
     bool edge = (read32(b, gpio(pins[IRQ], GPIO_IRQ_LATCH)) & 1u) != 0;
     *frame_ready = edge || (read32(b, gpio(pins[IRQ], GPIO_IO)) & GPIO_INPUT);
@@ -537,7 +539,7 @@ bool pogo_sm8750_begin(struct pogo_sm8750_backend *b, const struct pogo_sm8750_p
     b->code_bytes = bytes;
     b->code_sum = word_sum;
     b->source_hz = source_hz;
-    b->state = POGO_SM8750_PREPARING;
+    b->state = b->prepared = POGO_SM8750_PREPARING;
     return true;
 }
 
@@ -682,20 +684,32 @@ enum pogo_sm8750_state pogo_sm8750_step(struct pogo_sm8750_backend *b)
         }
         if (ok) {
             b->image = NULL;
-            b->state = POGO_SM8750_READY;
+            b->state = b->prepared = POGO_SM8750_READY;
+            b->prepared_us = now_us(b);
             return b->state;
         }
         break;
     }
     if (!ok) {
         b->image = NULL;
-        b->state = POGO_SM8750_UNAVAILABLE;
+        b->state = b->prepared = POGO_SM8750_UNAVAILABLE;
+        b->prepared_us = now_us(b);
     } else {
         b->phase = next;
         b->delay_us = delay;
         b->phase_since = now_us(b);
     }
     return b->state;
+}
+
+unsigned pogo_sm8750_delay(struct pogo_sm8750_backend *b, unsigned limit_us)
+{
+    if (b->sealed || b->state != POGO_SM8750_PREPARING)
+        return limit_us;
+    uint64_t since = now_us(b) - b->phase_since;
+    if (since >= b->delay_us)
+        return 0;
+    return b->delay_us - since < limit_us ? (unsigned)(b->delay_us - since) : limit_us;
 }
 
 bool pogo_sm8750_lid_closed(struct pogo_sm8750_backend *b, bool *closed)
@@ -710,6 +724,14 @@ struct pogo_uefi_kb *pogo_sm8750_keyboard(struct pogo_sm8750_backend *b)
 {
     return !b->sealed && b->state == POGO_SM8750_READY && b->keyboard.state == POGO_UEFI_RUNNING
            ? &b->keyboard : NULL;
+}
+
+/* SE6 runs, is clocked and is on the pads: the one state a next owner could
+ * meet on the bus. With any of the three gone nothing toggles SDA/SCL. */
+static bool drives_bus(uint32_t terms)
+{
+    return (terms & (POGO_STOP_SOFT_M_ACTIVE | POGO_STOP_SOFT_CMD_OWNED)) &&
+           (terms & POGO_STOP_HARD_CLOCKS) && (terms & POGO_STOP_HARD_PINS);
 }
 
 bool pogo_sm8750_stop(struct pogo_sm8750_backend *b)
@@ -728,11 +750,11 @@ bool pogo_sm8750_stop(struct pogo_sm8750_backend *b)
         ok = release(b) && irq && reset;
     }
     b->image = NULL;
-    /* A stop that executed the full containment but could not verify the
-     * SE6 engine or gpio97 latch state (soft terms only) is degraded, not
-     * unsafe: the MCU is in reset and cannot drive the bus, and XNU's
-     * keyboard driver never touches the QUP. Only a hard term blocks. */
-    if (ok || !(b->stop_terms & POGO_STOP_HARD)) {
+    /* Every containment step was tried. What did not read back costs the menu
+     * its keyboard, not the user the start: the MCU only answers a master,
+     * and each OS sets reset, rails and pins itself (PianoKeyboard.cpp
+     * powerOn, geni-se and pinctrl on Linux; HyperOS follows a cold reset). */
+    if (ok || !drives_bus(b->stop_terms)) {
         b->degraded = !ok;
         b->state = POGO_SM8750_STOPPED;
         return true;

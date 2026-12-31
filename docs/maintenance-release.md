@@ -34,7 +34,8 @@ Three things are left out of the release, and the tablet puts them in ([assembly
 - **Apple's files.** The tablet fetches the members of the IPSW it needs from Apple.
 - **The vendor's firmware.** The drivers' objects have empty places for it, and `installer.img` has none. Both are filled from the tablet's
   own Android partitions, by [known digests](../firmware/known-sets/).
-- **The vendor's UEFI drivers.** `uefi.recipe.json` names 175 files at the commits of `unixnu.lock` in their publishers' repositories, and
+- **The vendor's UEFI drivers.** `uefi.recipe.json` names 175 files at the commits of `unixnu.lock` in their publishers' repositories and
+  the two images of the touch controller, which the tablet takes from its own Android (`release-uefi.py` refuses to go on without them), and
   `uefi.own.bin` has the bytes that are ours. The tablet makes the same image again, byte for byte
   ([uefi_recipe.py](../tooling/firmware/uefi_recipe.py)).
 
@@ -50,6 +51,31 @@ A macOS that a computer installed (`tooling/persist`, the pipeline) is updated t
 ([adopted.py](../tooling/installer/adopted.py)). Its kernel arguments, device tree, store seed and trusted code stay; the kernel collection,
 the programs and the boot partition become the release's. Apple's trust caches must all be in the installed one, which tells that it is the
 macOS of the release. Any other one is refused, with macOS unchanged. The entry of its boot menu becomes `macos`.
+
+## Working in it from a computer
+
+`tooling/persist/maint-shell.py` runs commands and copies files over the USB cable (macOS and Linux):
+
+```sh
+P=tooling/persist/maint-shell.py
+python3 $P run 'cat /proc/partitions'      # output, and the command's exit status; --timeout SECONDS, -i for standard input
+python3 $P push FILE /run/FILE             # and: pull /run/FILE FILE
+python3 $P screen screen.png               # what the tablet shows
+```
+
+The environment starts with its serial port alone, as `install.sh` and `install.cmd` expect it. The first call switches the USB
+network on ([net_shell.py](../tooling/installer/net_shell.py)): the gadget is bound again once, with a network function (NCM) behind the
+serial one, and the serial port comes back with the same identity. Do not do this while `install.sh` or `install.cmd` copies files. It
+lasts until the tablet restarts. It is not the default because Windows 10 has no driver of its own for NCM
+([Microsoft's list](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/supported-usb-classes) has one from Windows 11 on)
+and every computer would get a second network connection.
+
+Each tablet's link is a `/30` in `NETWORK` of [net_shell.py](../tooling/installer/net_shell.py), and its MACs are its own; both come from a digest of the serial number. The computer
+gets its address by DHCP, without a router or a DNS server. The shell on port 2323 has no login, like the serial port. Its socket is
+bound to the USB interface, so it does not answer on Wi-Fi. When the network does not come up, everything goes over the serial port.
+`--serial-only` leaves the network alone, and `--tablet ADDRESS` chooses between two tablets.
+
+Host test: `tooling/installer/tests/test_net_shell.py`.
 
 ## Making one
 
@@ -87,6 +113,9 @@ person's values; paths of the build computer; an environment made for other arch
 driver's firmware empty by its symbol and refuses a touch driver with one tablet's calibration. `release-assets.sh` runs the gate again.
 
 ## Preflight and virtual tablet rehearsal
+
+Before the kexts are packed, link them once with the collection the tablets have: `python3 tooling/kc/check-kexts-fit.py KEXTDIR`
+([Space](kc-space.md#2-the-measuring-tool-toolingk27kc-spacepy)). A release whose kexts do not fit stops the installer on every tablet.
 
 Before publishing or testing a packed `DIST` directory on hardware, run
 [rehearse-release.py](../tooling/release/rehearse-release.py):

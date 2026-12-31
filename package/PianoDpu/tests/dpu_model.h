@@ -6,7 +6,7 @@
 //     VSYNC_PERIOD_F0 is a shadow taken at a CTL INTF flush;
 //   - the CTL: FLUSH bits latch at INTF1's frame start. A stopped CTL consumes a route change after SW_RESET and START.
 //   - the DSPPs' PCC words: shadows taken at a CTL DSPP flush (CTL_DSPP_n_FLUSH bit 4);
-//   - each DSI controller's video TOTAL with its timing shadow (DB mode, flush) at one of the two candidate places (DbHw), latched at
+//   - each DSI controller's video TOTAL with its timing shadow (DB mode + 0x1e8, flush + 0x1e4), latched at
 //     its INTF's frame start; a frame whose DSI and INTF totals differ, or a TOTAL that changes inside a frame, is a glitch and sets
 //     the INTF's underrun bit in DPU TOP0 (cleared by INTR_CLEAR);
 //   - each DSI controller's command DMA from its FIFO: TRIG_DMA sends the FIFO's packet in the next vertical blanking (or at once when
@@ -28,7 +28,6 @@ namespace model {
 using namespace pianodpu;
 using namespace pianodpu::slices;
 
-enum class DbHw : uint8_t { sunuefi, downstream };   // where the hardware's DSI timing DB mode / flush really are
 constexpr uint32_t kHtotal = 576;
 
 struct Store {
@@ -51,7 +50,6 @@ struct LongPacket {
 
 struct Dpu {
   // ---- configuration (set before use)
-  DbHw dbHw = DbHw::sunuefi;
   bool blockDma = true;                 // TRIG_CTRL bit 12 as the boot stages left it
   bool dmaHang[2] = {false, false};     // a link's command DMA never finishes
   bool retainBusyVideo[2] = {};         // losing the INTF input can strand the host video FSM
@@ -72,6 +70,8 @@ struct Dpu {
   bool handleUnderrunIrq = false;
   uint32_t irqUnderruns = 0;
   bool resetPccOnTimingChange = false;
+  uint32_t oversleepUs = 0;             // every blocking sleep ends this much late (IOSleep's own latency)
+  uint64_t porchHiddenUntil = 0;        // until then no read of INTF1's line counter falls in the front porch (every window missed)
   unsigned lateDmas = 0;               // delay this many DMA completions past a short front porch
   bool countEnableIgnored[2] = {false, false};   // COUNT_EN writes do not change the readback or live counters
   bool ctlResetStuck = false;
@@ -223,6 +223,11 @@ struct Dpu {
           intf[i].period = intf[i].shadow;
           intf[i].htotal = regs[intfReg(i, kIntfHsyncCtl)] >> 16;
           intf[i].fetch = regs[intfReg(i, kIntfProgFetch)];
+          // The hosts take a mode's words on the line of the front porch the fetch starts on, or an engine runs a frame without them.
+          if (timingChanged && modeWrites &&
+              ((regs[intfReg(i, kIntfConfig2)] & kIntfDynamicRefresh) != kIntfDynamicRefresh ||
+               regs[intfReg(i, kIntfProgDrStart)] != (intf[i].fetch - 1) / intf[i].htotal))
+            ++glitches;
         }
     if (timingChanged && resetPccOnTimingChange) {
       for (unsigned d = 0; d < 2; ++d)
@@ -411,7 +416,8 @@ struct Dpu {
   {
     Dsi &d = dsi[l];
     const uint32_t ctrl = regs[dsiReg(l, kDsiCtrl)], tpg = regs[dsiReg(l, kDsiTpgCtrl)], dma = regs[dsiReg(l, kDsiCmdDmaCtrl)];
-    if (!(ctrl & 1u) || !(ctrl & 4u) || tpg != 0x30006u || !(dma & (1u << 28)) || !regs[dsiReg(l, kDsiDmaLength)] || d.fifo.empty())
+    if (!(ctrl & 1u) || !(ctrl & 4u) || tpg != 0x30006u || !(dma & (1u << 28)) || !regs[dsiReg(l, kDsiDmaLength)] || d.fifo.empty() ||
+        d.fifo.size() % 2)   // the FIFO is 64 bits wide: an odd word count is not a whole transfer
       return;   // not a FIFO transfer the engine takes: nothing happens
     const uint8_t firstType = uint8_t((d.fifo[0] >> 16) & 0x3fu);
     if ((firstType == 0x39 || firstType == 0x0a) && hangLongAt[l] && ++longsSeen[l] >= hangLongAt[l]) {
@@ -456,7 +462,10 @@ struct Dpu {
     for (unsigned i = 1; i <= 2; ++i) {
       if (pa == intfReg(i, kIntfStatus)) return intf[i].on ? 1u : 0u;
       if (pa == intfReg(i, kIntfFrameCount)) return intf[i].frames;
-      if (pa == intfReg(i, kIntfLineCount)) return intf[i].counting ? line(i) : 0;
+      if (pa == intfReg(i, kIntfLineCount)) {
+        if (i == 1 && ns < porchHiddenUntil && line(i) >= kVActiveEnd) return kVActiveEnd - 1;
+        return intf[i].counting ? line(i) : 0;
+      }
       if (pa == intfReg(i, kIntfVsyncPeriod)) return intf[i].shadow;
       if (pa == intfReg(i, kIntfEn)) return regs[pa];
     }
@@ -477,13 +486,11 @@ struct Dpu {
         return (dsi[l].dmaPending ? 2u : 0u) | (video || dsi[l].videoStuck ? 8u : 0u);
       }
       if (pa == dsiReg(l, kDsiTrigCtrl)) return 4u | (blockDma ? 1u << 12 : 0u);
-      if (pa == dsiReg(l, dbModeWord())) return dsi[l].db ? 1u : 0u;
+      if (pa == dsiReg(l, kDsiTimingDb)) return dsi[l].db ? 1u : 0u;
     }
     auto it = regs.find(pa);
     return it == regs.end() ? 0 : it->second;
   }
-  uint32_t dbModeWord() const { return dbHw == DbHw::sunuefi ? kDsiShadow[2] : kDsiShadow[1]; }
-  uint32_t dbFlushWord() const { return dbHw == DbHw::sunuefi ? kDsiShadow[1] : kDsiShadow[0]; }
   bool wr(uint64_t pa, uint32_t v, int panelCtl = -1)
   {
     tick(150);
@@ -630,12 +637,12 @@ struct Dpu {
         }
         return true;
       }
-      if (pa == dsiReg(l, dbModeWord())) {
+      if (pa == dsiReg(l, kDsiTimingDb)) {
         if (!v && d.armed) ++glitches;   // DB mode dropped before the latch
         d.db = v & 1u;
         return true;
       }
-      if (pa == dsiReg(l, dbFlushWord())) {
+      if (pa == dsiReg(l, kDsiTimingFlush)) {
         if (v & 1u && d.db) d.armed = true;
         return true;
       }
@@ -652,8 +659,9 @@ struct Dpu {
         if (v & 1u) trigger(l);
         return true;
       }
-      if (dbHw == DbHw::downstream && pa == dsiReg(l, kDsiShadow[2])) {   // the TPG FIFO reset there
+      if (pa == dsiReg(l, kDsiFifoReset)) {   // held: the FIFO takes no command
         if (v & 1u) d.fifo.clear();
+        regs[pa] = v;
         return true;
       }
     }
@@ -661,7 +669,7 @@ struct Dpu {
     return true;
   }
   void delayUs(uint32_t us) { tick(uint64_t(us) * 1000); }
-  void sleepMs(uint32_t ms) { tick(uint64_t(ms) * 1000000); }
+  void sleepMs(uint32_t ms) { tick(uint64_t(ms) * 1000000 + (ms ? uint64_t(oversleepUs) * 1000 : 0)); }
   // K11 #6: the slices' Io::waitEdge — one wait of the vsync (the next INTF1 frame start) within us. True: the model
   // reached the edge (the frame counter moved); false: the budget ran out first (or no engine runs): the caller's spin.
   bool waitEdge(uint32_t us)

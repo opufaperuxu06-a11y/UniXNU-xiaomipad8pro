@@ -429,6 +429,19 @@ class HostInstallTest(unittest.TestCase):
         self.assertEqual(paren_depth, 0, 'unbalanced parentheses in install.cmd')
         self.assertEqual(sorted(targets - labels), [], 'undefined goto/call label targets in install.cmd')
 
+    def test_11b_no_bare_path_in_a_block_of_install_cmd(self):
+        # cmd puts a variable's text in before it looks for the closing bracket: "...\\UniXNU (1)\\installer.img" ended the block there.
+        depth, bare = 0, []
+        for line in (HOST_INSTALL / 'install.cmd').read_text('utf-8').splitlines():
+            if line.startswith('::') or re.match(r'\s*rem\b', line):
+                continue
+            code = re.sub(r'\^[()]', '', re.sub(r'"[^"]*"', '""', line))
+            if depth and re.search(r'%(IMAGE|IMG_DIR|CACHE_DIR|SUMS_FILE|FASTBOOT|PY_CMD|SCRIPT_DIR|TMP_OUT)%', code):
+                bare.append(line.strip())
+            depth += bool(re.search(r'\(\s*$', code)) - bool(re.match(r'\s*\)', code))
+        self.assertEqual(depth, 0)
+        self.assertEqual(bare, [])
+
     def test_12_pack_maint_release_copies_launchers_without_adding_to_sums(self):
         dist = self.root / 'packed'
         dist.mkdir()
@@ -670,6 +683,64 @@ class HostInstallTest(unittest.TestCase):
             refusals = [i for i, line in enumerate(lines) if re.search(start, line) and not re.search(other, line)]
             self.assertEqual(len(refusals), 16, name)
             self.assertEqual([lines[i] for i in refusals if not written.search(lines[i + 1])], [], name)
+
+    def cmd_block(self, prefix):
+        lines = INSTALL_CMD.read_bytes().decode('utf-8').splitlines()
+        return '\n'.join(line[6:] for line in lines if line.startswith(f'::{prefix}: '))
+
+    def test_17_install_cmd_fetches_the_uefi_modules_before_the_tablet_is_looked_for(self):
+        text = INSTALL_CMD.read_bytes().decode('utf-8').replace('\r\n', '\n')
+        full_run = text[text.index('\n:step1\n'):text.index('\n:step3\n')]
+        self.assertIn('call :check_installer_image\nif not "%EXIT_CODE%"=="0" goto :cleanup\n'
+                      'call :run_uefi_prefetch\nif not "%EXIT_CODE%"=="0" goto :cleanup\n', full_run)
+        self.assertLess(text.index('\n:step3\n'), text.index('" devices >'))
+        self.assertLess(text.index('\n:step3\n'), text.index(' boot "%IMAGE%"'))
+        only = text[text.index('goto :step1\n'):text.index('\n:step1\n')]
+        self.assertLess(only.index('call :run_uefi_prefetch'), only.index('call :find_python3'))
+        self.assertIn('if not "%UEFI_STATE%"=="all" set "EXIT_CODE=1"', only)
+
+        step = text[text.index('\n:run_uefi_prefetch\n'):text.index('\n:run_host_prefetch\n')]
+        self.assertIn('if "%NO_PREFETCH%"=="1" goto :eof\n', step)
+        self.assertIn(r'if not exist "%CACHE_DIR%\prebuilt-manifest.json" goto :eof', step)
+        self.assertIn("StartsWith('::PF: ')", step)
+        # What the PowerShell part answers with is what the batch part reads.
+        script = self.cmd_block('PF')
+        self.assertIn('$ExitGoOn, $ExitQuit, $ExitAgain, $ExitNoList = 10, 11, 12, 13', script)
+        for code, then in (('10', 'goto :eof'), ('11', '('), ('12', 'goto :uefi_prefetch_try'), ('13', 'goto :eof')):
+            self.assertIn(f'if "%UEFI_RC%"=="{code}" {then}\n', step)
+        self.assertIn('--no-prefetch ', text[text.index('\n:show_help\n'):text.index('\n:args_done\n')])
+
+    def test_18_install_cmd_uefi_routes_and_file_checks(self):
+        script = self.cmd_block('PF')
+        order = ['https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net',
+                 'https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://cdn.jsdelivr.net']
+        self.assertEqual(re.findall(r"'(https://[a-z.-]+)'", script), order)
+        # jsDelivr only for a full commit: a branch or tag there can be an older copy.
+        pinned = re.compile(re.search(r"-cmatch '(\^https://raw[^']+)'", script)[1])
+        raw = 'https://raw.githubusercontent.com/owner/repo'
+        self.assertEqual(pinned.match(f'{raw}/{"0a" * 20}/uefi/A.efi').groups(), ('owner/repo', '0a' * 20, 'uefi/A.efi'))
+        for other in (f'{raw}/main/A.efi', f'{raw}/{"0a" * 19}/A.efi', f'{raw}/{"0A" * 20}/A.efi', f'{raw}/{"0a" * 20}/A.efi?x=1',
+                      f'https://github.com/owner/repo/{"0a" * 20}/A.efi'):
+            self.assertIsNone(pinned.match(other), other)
+        self.assertIn('/gh/$($Matches[1])@$($Matches[2])/$($Matches[3])', script)
+        for needed in ('SecurityProtocolType]::Tls12', '$Workers = 8', '$FirstByteMs = 8000', 'GetSystemWebProxy()', '$env:HTTPS_PROXY',
+                       '[Console]::IsInputRedirected', "notmatch '^[0-9a-f]{64}$'"):
+            self.assertIn(needed, script)
+        # The hash is compared before anything is written, and the name is given last.
+        steps = ['.ComputeHash($data)', 'WriteAllBytes("$final.part", $data)', 'Move("$final.part", $final)', '$Arrived.Enqueue(']
+        self.assertEqual(sorted(steps, key=script.index), steps)
+        # Nothing for tests or of the machine it runs on is in the shipped script.
+        self.assertEqual(set(re.findall(r'\$env:(\w+)', script)), {'PIANO_HOST_CACHE', 'HTTPS_PROXY', 'HTTP_PROXY'})
+
+    def test_19_install_cmd_batch_lines_have_no_unescaped_operators_in_texts(self):
+        text = INSTALL_CMD.read_bytes().decode('utf-8')
+        echoes = [line.strip() for line in text.splitlines() if re.match(r'\s*echo ', line)]
+        self.assertGreater(len(echoes), 100)
+        for line in echoes:
+            bare = re.sub(r'"[^"]*"', '', re.sub(r'\^.', '', line))
+            self.assertNotRegex(bare, r'[<>|&]', line)
+            self.assertNotRegex(re.sub(r'%(?:[A-Z_0-9]+|~?\d)%?', '', bare), '%', line)
+        self.assertNotIn('enabledelayedexpansion', text.lower())
 
 
 if __name__ == '__main__':

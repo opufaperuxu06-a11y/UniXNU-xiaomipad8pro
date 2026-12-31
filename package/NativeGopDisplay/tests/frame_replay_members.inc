@@ -6,7 +6,17 @@ uint32_t callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest *cursor = nul
 void traceFlip(const IOSurface *, const PianoDpuFlipRequest &, bool, bool) const;
 void traceCursor(const PianoDpuCursorRequest &, bool, bool, uint32_t) const;
 void traceDirect(const PianoDpuDirectRequest &, const PianoDpuCursorRequest *, bool, uint32_t) const;
-void traceRecord(gopcompose::fliptrace::Present &) const;
+void traceRecord(gopcompose::fliptrace::Present &, const void *base = nullptr) const;
+// The jobs that write a surface, by its first page: the newest of them.
+static uint64_t surfacePage(const IOSurface *surface) { return reinterpret_cast<uintptr_t>(surface); }
+std::vector<std::pair<uint64_t, uint64_t>> writers;
+uint64_t surfaceWriter(uint64_t page) const
+{
+  uint64_t newest = 0;
+  for (const auto &[at, fence] : writers)
+    if (at == page) newest = std::max(newest, fence);
+  return newest;
+}
 void traceBegin(uint64_t);
 void traceVsync();
 void copyLoop();
@@ -31,7 +41,7 @@ bool drawJob(const Job &job, bool covered, bool *flipped, bool *shown)
 gopcompose::Busy fBusy;
 gopcompose::PanelPower fPanelPower;
 struct { unsigned kicks = 0; void interruptOccurred(void *, void *, int) { ++kicks; } } jobDone, *fJobDone = &jobDone;
-bool fCopyStop = false, fDirectBarrier = false, fDirectBarrierDone = false, fDirectBarrierOK = false, fPanelNeedsFull = false;
+bool fCopyStop = false, fDirectBarrier = false, fDirectBarrierDone = false, fDirectBarrierOK = false, fDirectBarrierDark = false, fPanelNeedsFull = false;
 bool fWakeFrameSync = false, fCopyThreadDone = false, fPanelNeedsWake = false, fDpuPanel = false, fLastFlipped = false;
 uint32_t fPanelSystem = 0, fPanelAPI = 0, *fDirectShadowPixels = nullptr;
 OSObject *fPanelTouch = nullptr;
@@ -47,6 +57,7 @@ static void releaseJob(const Job &) {}
 // The family's gate offers the worker one job at a time; the copy loop sleeps here when it has none.
 std::vector<void (*)(NativeGopDisplay &)> script;
 size_t scene = 0;
+bool timeOut = false;   // the sleep a script step stood in for ran to its deadline
 void idle()
 {
   // The gate completes each swap whose job is over, in order.

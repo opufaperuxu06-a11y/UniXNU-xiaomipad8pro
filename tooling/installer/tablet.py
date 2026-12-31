@@ -58,6 +58,7 @@ BACKUP, SAVED = environment.KEEP
 STATE = DIR + '/state.json'
 LOG = DIR + '/install.log'
 MENU = menu_config.MENU
+MENU_KEYBOARD = 'EFI/UniXNU/firmware/PianoKeyboard/MCU_Upgrade.bin'   # where the start menu looks (firmware/bootmenu/pogo_uefi_platform.h)
 SCAN = 'EFI/UniXNU/scan'
 ESP_UPDATES = 'EFI/UniXNU/Update'   # on hidden ESP: primary userland update handoff (v1.2.0+)
 ESP_CACHE = 'EFI/UniXNU/Cache'      # on hidden ESP: the release staged before the reboot, deleted after apply but for uefi/
@@ -1396,6 +1397,25 @@ class TabletInstaller(Environment):
         self.channel.run('sync')
         self.put(root, MENU, menu)
         self.channel.run('sync')
+        self.drop_payloads(root)
+        self.put_menu_keyboard(root)
+
+    def put_menu_keyboard(self, root):
+        """The keyboard cover's controller image, from this tablet's Android, where the start menu reads it. It comes last, when the version
+        before has made room, and nothing that goes wrong with it stops an installation: the menu then has the volume keys and touch."""
+        source, target = self.assembled.get('menu_keyboard'), root / MENU_KEYBOARD
+        if source is None:
+            return
+        try:
+            if not target.is_file() or digest(target) != digest(source):
+                self.room(root, [source])
+                self.put(root, MENU_KEYBOARD, source)
+        except (OSError, RuntimeError, ValueError) as error:
+            note('menu-keyboard', error=' '.join(str(error).split())[:200])
+            try:
+                target.with_name(target.name + '.NEW').unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _write_update_tree(self, root, rel_dir, whole):
         made = self.assembled
@@ -1563,6 +1583,23 @@ class TabletInstaller(Environment):
         except Exception as error:
             note('boot-flag', target=target, error=str(error)[-200:])
 
+    def keep_modules(self, root):
+        """The UEFI modules this version was built from stay on the ESP, 7.6 MB under their SHA-256: the next version, by a computer or by the
+        tablet's own update, needs no GitHub for them (W-469). Without room, or after a stop, only that download comes back."""
+        modules = [path for path in sorted((self.work / 'assembled' / 'uefi-modules').glob('*')) if re.fullmatch('[0-9a-f]{64}', path.name)]
+        kept = root / ESP_CACHE / 'uefi'
+        size = lambda path: path.stat().st_size if path.is_file() else -1
+        new = [path for path in modules if size(path) != size(kept / path.name)]
+        disk = os.statvfs(root)
+        if not new or 8 + sum(-(-size(path) // disk.f_frsize) for path in new) > disk.f_bavail:
+            return
+        try:
+            kept.mkdir(parents=True, exist_ok=True)
+            for path in new:
+                shutil.copyfile(path, kept / path.name)   # a torn one fails its SHA-256 and is fetched again
+        except OSError as error:
+            note('keep-modules', error=str(error)[-200:])
+
     def finish(self, start):
         # Before the state goes: a stop in between resumes here. Whether or not this run wrote boot_a, its starts have been counted since
         # it was first written. Delete temporary pre-staged caches on ESP and legacy Shared immediately once finished.
@@ -1577,6 +1614,7 @@ class TabletInstaller(Environment):
                     shutil.rmtree(path, ignore_errors=True)
                 elif not path.is_dir():
                     path.unlink(missing_ok=True)
+            self.keep_modules(root)
             if (root / ESP_CACHE).is_dir() and not any((root / ESP_CACHE).iterdir()):
                 (root / ESP_CACHE).rmdir()
             (root / STATE).unlink(missing_ok=True)
@@ -1841,7 +1879,6 @@ class TabletInstaller(Environment):
                 self.put(root, f'{DIR}/{role}', self.outputs[role])
             files = self.assembly()['esp_files'](self.assembled['esp'])
             self.put_files(root, {**self.device_files(), **files})
-            self.drop_payloads(root)
 
     def device_files(self):
         """This tablet's own ESP files: its identity, and its sensor pack when one was built."""
@@ -1976,7 +2013,6 @@ class TabletInstaller(Environment):
             self.put_state(root)
             files = assembly['esp_files'](self.assembled['esp'])
             self.put_files(root, {**self.device_files(), **files})
-            self.drop_payloads(root)
         self.write_boot(True)
         self.finish('menu')   # the first start is macOS, and the default the user chose stays
         shutil.rmtree(self.path(UPDATE_DOWNLOADS), ignore_errors=True)

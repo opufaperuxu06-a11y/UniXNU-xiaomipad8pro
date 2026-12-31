@@ -228,7 +228,7 @@ class Files(unittest.TestCase):
                     patch.object(direct, 'make_system', make):
                 plan = direct.assemble_beside(self.target, self.window, downloads, '27.3.1', 'apfs', self.root,
                                               None, {}, prepare, self.esp)
-            zero.assert_called_once_with(self.target, self.window.position(runs[0][0], 96*P), 96*P)
+            zero.assert_called_once_with(self.target, self.window.position(runs[0][0], 96*P), 96*P, None)
             detach.assert_called_once()
             self.assertEqual(plan['xid'], (1, 2))
             self.assertEqual(self.state()[1][1::2], hashes[1::2])
@@ -269,7 +269,7 @@ class Files(unittest.TestCase):
                 patch.object(sd, 'finish', return_value={w.pages-1}), patch.object(build, 'check'), \
                 patch.object(sd, 'volumes', return_value=record(self.new)), patch.object(build, 'system') as system:
             direct.assemble(self.target, w, downloads, '27.3.1', 'apfs', self.root, members, {}, prepare)
-            zero.assert_called_once_with(self.target, begin, 24 << 30)
+            zero.assert_called_once_with(self.target, begin, 24 << 30, None)
             loop.assert_called_once_with(self.target, begin, w.pages*P)
             detach.assert_called_once_with('loop')
             self.assertEqual(received, [(self.main*P, system.call_args.kwargs['grown'])])
@@ -395,14 +395,13 @@ class Files(unittest.TestCase):
         args = boot.arguments(inst.Window('macos_data', 0, 33816576, 90472434))
         names = {boot_args.name_of(w) for w in args}
         for absent in ('-v', 'piano-reset-after', 'piano-reset-to',
-                       'union-hide-lower', 'droidvm-utc', 'native-ufs-root-part'):
+                       'union-hide-lower', 'droidvm-utc', 'native-ufs-root-part', 'piano-dpu-dyn-refresh'):
             self.assertNotIn(absent, names)
         self.assertNotIn('piano-cpuidle=1', args)
         for present in ('validation_disables=0x800', 'amfi_unrestrict_task_for_pid=1',
                         '-apfs_shared_datavolume', 'sheng-gpu-addon=1',
                         'panic_on_crash_disabled=1', 'acm_fastsim=1', 'cs-native4k-skip=1',
                         'piano-boot-guard=180', 'piano-cpuidle=0', 'piano-cpuidle-period=0',
-                        'piano-dpu-dyn-refresh=0',
                         'piano-rtc=1', 'piano-gpu-daily=1', 'piano-gpu-dcvs-max=1100',
                         'piano-sleep=1', 'piano-sleep-state=3', 'piano-cdsp=1', 'piano-fastrpc=1',
                         'native-ufs-pool-only=1', 'data-persist=2',

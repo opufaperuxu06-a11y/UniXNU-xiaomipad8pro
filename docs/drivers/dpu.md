@@ -49,7 +49,7 @@ hypervisor family, "K90" = an SM8750 phone). Every offset is in `package/PianoDp
 | DSI command path | per controller (offsets from its base): CTRL bit 2 command mode (set beside video for a transfer); CMD_DMA_CTRL +0x3c (31 broadcast, 30 master, 28 from buffer/FIFO, 26 low power); DMA length +0x4c; TRIG_CTRL +0x84 (DMA trigger 2:0, 4 = software; bit 12 BLOCK_DMA_WITHIN_FRAME); TRIG_DMA +0x90; STATUS0 bit 1 DMA busy; INTR_CTRL +0x110 (bit 0 DMA done, write-one-to-clear; odd bits enables); TEST_PATTERN_GEN_CTRL +0x15c = 0x30006 makes the DMA read the controller's command FIFO +0x17c (no DMA buffer through the SMMU); +0x390 bit 1 cleared for the transfer; short write = header 0x80000000 \| 0x05 << 16 \| command, a pad word, length 4 | msm dsi.xml, dsi_host.c; UniXNU-sm8750-common PeripheralIO.h | verified (sources); +0x390's meaning, TRIG_CTRL as left: needs-boot (B1e logs them) |
 | DCS mode | the panel's commands go in low power (MIPI_DSI_MODE_LPM), on both links (DSI0 then DSI1) | panel | verified (source) |
 | Panel sleep | off: 0x28, 20 ms, 0x10, 100 ms; on: 0x11, 120 ms, 0x29, 10 ms; the stock term sequence is the same (05 28, FF 14, 05 10, FF 64) | panel, XML | verified (sources) |
-| DSI timing shadow | SunUEFI's working patch: DB mode base + 0x1ec, timing flush + 0x1e8 (msm-relative 0x1e8/0x1e4); downstream's list as the UniXNU ports read it: + 0x1e8 / + 0x1e4, with + 0x1ec the TPG FIFO reset PeripheralIO pulses | SunUEFI, PeripheralIO | **conflicting: needs-boot** (`piano-dpu-refresh-db` selects; default SunUEFI's) |
+| DSI timing shadow | DB mode +0x1e8, flush +0x1e4; +0x1ec is the TPG FIFO reset | Xiaomi's and OnePlus's `dsi_ctrl_reg.h`, the sister tablet port | **settled** (2026-12-31): SunUEFI's +0x1ec / +0x1e8 were 4 bytes off ([why](dpu-m3.md#runtime-60-90-120-and-144-hz)) |
 | macOS's colour inputs | `swap_set_color_matrix`: IOMFBColorFixedMatrix is not a bare 9 × u64: the identity arrives as 0 0 0, 1 0 0, 0 1 0 in its first 72 bytes (pad1, 2026-12-27), so it is logged and not applied; `set_gamma_table`: IOMFBGammaTable taken as 3 × (1 + 256) u32, 0xc0c bytes (iOS night-light tools' layout) | Asahi, GammaThingy (facts) | **inferred: needs-boot (B1d-0 logs the raw bytes)** |
 
 ## 3. Ubuntu as the specification
@@ -290,6 +290,9 @@ wake, and requests the configured Night Shift replay. A failure during an accept
 check recovery.
 In `DpuPanel.h`, the off sequence transmits both DCS commands from the two host FIFOs while timing runs. It uses hardware
 blanking when available and waits for INTF1's front porch otherwise. Each command has a 50 ms DMA completion deadline.
+The porch wait takes the line time of the live timing, sleeps at most once, and polls from there: with 2310 lines the window is lines
+2244..2302, 213 us at 120 Hz, 284 us at 90 and 177 us at 144 (60 and 30 Hz: 8.5 and 25.2 ms), and a blocking sleep can end later than
+that. Until W-451 it slept again after each miss, with the 120 Hz line time, and at 144 Hz once passed seven porches in 50 ms.
 The worker then clears the master request, waits for both effective engines to stop, hands off the CTL to INTF2 and stops
 INTF2. It clears programmable fetch after both counters freeze.
 
@@ -316,6 +319,17 @@ engines running: it sends `0x11`/`0x29` alone whatever the bit says, because no 
 A failed wake aborts an owned DMA in the stopped command path before restoring its saved settings. When the hosts can
 be restored, the driver attempts the bonded video restart. The copy worker waits for each sleep and wake to
 end, without a deadline: until then the touch stays parked and the backlight off (`drm_panel_unprepare` orders it so too).
+With the engines running, a wake command that was not sent (no front porch within 50 ms, a busy host) is tried three times. If it still was
+not sent, nothing reached the panel and the scan-out never stopped: the panel stays asleep, the flips stay paused, and PianoDpu answers
+`kIOReturnNotReady`. NativeGopDisplay then keeps the backlight off and the touch parked but the display attached, so block 0x41 and
+`set_digital_out_mode` go on answering, and the next display-on asks again (W-451). A refused bandwidth vote before the wake ends the same way.
+A rate change whose check fails, and the check of the way back too, ends in the same dark but attached state (W-462): `holdTiming` pauses
+the flips with every window still pinned, and NativeGopDisplay's `holdPanel` turns the lamps off and asks for the panel's wake once. That wake
+(`recoverTiming`) writes the wanted rate again through the ordinary CTL flush, also when the registers already read it, and checks it as at a
+start: five windows of four frames, each link by itself, up to three times. A pass resumes the flips; a refusal waits for the next display-on.
+The timing engines are not stopped for it, because a wake after stopped engines can be grey. The idle refresh stays off for the boot, as after
+its other failures. An MDP clock in an unknown state, and every flush or SMMU state of the pipes that could not be proven, still end the
+presentation for the boot: a display off and on says nothing about the memory the pipes read.
 A wake that missed a command over verified scan-out answers `kIOReturnIOError`: the copy worker releases touch, resumes
 presentation and the backlight, and skips physical panel sleep for the rest of the boot. A wake that cannot verify both links
 (split DSI totals or INTF periods, a stopped engine, an unfinished DMA) leaves the flips paused and answers `kIOReturnOffline`:
@@ -376,7 +390,7 @@ stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that fam
   `machdep.piano_dpu_idle_hz`, `machdep.piano_dpu_idle_dark_hz`, `machdep.piano_dpu_idle_ms` and `machdep.piano_dpu_idle_deep_ms`
   change it on a running boot. `machdep.piano_dpu_idle_state` reads the rate, the target, the transitions, the last reason, the
   up-switch times and the time at each rate. The external hardware pair and `piano-dpu-panel` refuse idle refresh.
-  The lit idle and content-rate policies require `piano-dpu-dyn-refresh=0` and direct scan-out disabled.
+  The lit idle and content-rate policies require an external presentation without `piano-dpu-dyn-refresh=1` and direct scan-out disabled.
   It is armed only after NativeGopDisplay's first verified 120 Hz mode call.
 - **Failures (2026-11-29, after the first tablet run).** The runtime cadence check measures two line-anchored positions per link
   (frame and line counters read together inside the active lines), so it does not depend on when the polling thread wakes. The
@@ -429,8 +443,8 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-measure=MS` | 1000 | the frame-counter interval (20..10000) |
 | `piano-dpu-delay=S`, `piano-dpu-repeat=S`, `piano-dpu-samples=N` | 0, 0, 3 | wait first; re-measure every S s, N times (after WindowServer starts, across display sleep) |
 | `piano-dpu-refresh=plan\|60\|120\|auto` | off | B1c (needs `piano-dpu` >= 1): plan = the verdict and the twelve stores logged, nothing written; 60/120 = switch once at the start; auto = the idle policy (NativeGopDisplay reports swaps with the same argument) |
-| `piano-dpu-modes=1`, `=120` or `=144` | 0 | M3 verifies one fixed internal timing. `=1` selects 60 Hz. `=144` qualifies 144 Hz after the MM0 vote. Leave `piano-dpu-refresh` unset. `piano-dpu-refresh-db` selects the DSI shadow layout. [M3 qualification](dpu-m3.md) · [MM0 analysis](dpu-m3-bandwidth.md) |
-| `piano-dpu-refresh-db=0\|1\|2` | 1 | the DSI timing shadow: 1 SunUEFI's place (DB + 0x1ec, flush + 0x1e8), 2 downstream's (+ 0x1e8, + 0x1e4), 0 TOTAL written directly |
+| `piano-dpu-modes=1`, `=120` or `=144` | 0 | M3 verifies one fixed internal timing. `=1` selects 60 Hz. `=144` qualifies 144 Hz after the MM0 vote. Leave `piano-dpu-refresh` unset. [M3 qualification](dpu-m3.md) · [MM0 analysis](dpu-m3-bandwidth.md) |
+| `piano-dpu-refresh-db=0\|1` | 1 | the DSI timing shadow: 1 DB mode +0x1e8 and flush +0x1e4, 0 TOTAL written directly |
 | `piano-dpu-refresh-test=N` | 0 | first N round trips 120 → 60 → 120, a second at each rate; stops at an anomaly |
 | `piano-dpu-refresh-idle=MS`, `-burst=N`, `-window=MS`, `-dwell=MS` | 1000, 2, 250, 200 | the policy |
 | `piano-dpu-idle-refresh=N` | 1 with the built-in presentation pair, otherwise 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule, bit 3 content rate (60 Hz at <= 60 swaps/s); live through `machdep.piano_dpu_idle_refresh` |
@@ -448,26 +462,62 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-clkread=1` | 0 | Enables the root snapshot with MDP RCG/PLL0 rates, display CRM configuration and RPMh read responses for apps DRV-2 MM0/SH0/ACV/MC0 and MMCX/MXC. [SM8750 readback](dpu-clkread.md) |
 
 The handoff requires a fresh, full-panel slot 0 submission, a verified linear BGRA or UBWC layout and a producer lease for
-the exact backing and rendered revision. PianoA830 certifies a drained ring in the current producer epoch and excludes writes
+the exact backing and rendered revision. PianoA830 certifies the swap's fence in the current producer epoch and that no job may still write it, and excludes writes
 and cache changes to the leased allocation. An ordinary refusal can use the flip or copy path. When retiring a known frame,
 the worker can compose privately and recheck the producer before publishing the shadow.
 
 An indeterminate flip can still hold the offered allocation. The worker presents the last complete shadow before any attempt
 to decode those tiles, since the GPU can refuse their import until the display lease ends. CTL acceptance can precede the
 drain on both links. During that interval the pipes can already contain the submitted UBWC program while the last confirmed
-frame is linear. Retirement recognizes both programs and retains both windows until the shadow flush clears and a later
-boundary passes on both links.
+frame is linear. Retirement recognizes both programs and retains both windows until the shadow flush clears and both links have
+left the old frame.
 
 A direct window with the same surface, descriptor, length, layout, UBWC modifier and memory attribute generation can be
 reused without listing pages or invalidating the TLB. A superseded window keeps its surface, descriptor and prepare. The
 bounded LRU skips shown, pending and held windows. Replacement and eviction release the pin only after unmapping and TLB
 synchronization.
 
+The clean of a direct frame follows the policy of every flip (the clean, section 4.2 step 3): a write-combined backing is cleaned as
+a whole once for each generation of its attributes, then a frame needs the DSB alone. An ordinary flip and a direct frame of one
+window share that knowledge. This work lies between the GPU's fence and the flush, so each microsecond of it is taken from the
+GPU's part of the refresh. Until GitHub #29 every direct frame cleaned all of its 27 MB there: `fence_to_flush_us` of
+`machdep.piano_dpu_present_timing` read 2 to 8 ms and more for as many frames as `machdep.piano_dpu_direct_scanout` counted hits.
+Nothing in that interval waits for the panel; the wait for the latch comes after the flush. The `clean:` lines count direct frames too.
+What then remained, 1 to 2 ms for most direct frames, holds the GPU lease's comparison of 6,832 pages (W-203). PianoA830 now does it
+once for each wiring of a surface ([producer lease](dpu-direct-scanout-design.md#a830-producer-lease)): in
+`machdep.piano_gpu_busy`, `lease pages: known` counts the leases that needed no comparison and `compared` those that did. A drag
+adds three `compared` for a swapchain of three surfaces. Tablet 2, 2026-12-31, four drags: 2,880 known, 69 compared.
+
 A window holds a producer lease from the flush that stages it to the flush that replaces it, and that flush ends the lease only
-with proof: none of its stores was refused, both pipes read back the new address, and both links passed a frame boundary after CTL
-acceptance. Without it the leases, the pins and the panel's power stay, and the caller asks again. The next return to the shadow
+with proof: none of its stores was refused, both pipes read back the new address, and both links have left the old frame (next
+paragraph). Without it the leases, the pins and the panel's power stay, and the caller asks again. The next return to the shadow
 that has the proof ends every lease. PianoDpu answers that return also after flips went off for the boot, and the watch leaves an
 uncertain direct frame to it.
+
+Both links have left the old frame when each is past its programmable fetch start (`DpuFlip.h`, `edgeProof`). The order in a frame,
+measured on the tablet on 2026-12-01 over 3,995 latches: the last line of the picture is 2241, the fetch start (`INTF_PROG_FETCH_START`)
+is in line 2243 of 2310, and there `CTL_FLUSH` clears and the vsync interrupt comes (first reading after it: line 2246 to 2278).
+`FRAME_COUNT` moves only when the lines wrap, 67 lines (0.24 ms at 120 Hz) later, so 3,961 of those latches read an unmoved counter;
+the other 34 were flushed between the fetch start and the wrap. A counter that has not moved therefore says nothing against the edge.
+
+The proof has two halves. After the flush write both links were seen more than 12 lines ahead of the fetch start (12 lines are the
+bound of the bonded pair), so the flush was pending for the whole of the next fetch on both. And with `CTL_FLUSH` at 0 each link is
+past that start: its line is behind it, or its counter has moved and its line is not among the last 12 before the next start. The
+links must be in phase at that look. INTF2 may be up to 12 lines behind INTF1, so the wait looks again after 50 us. A flush written
+just before the fetch start, or behind it, gets its first half at the first lines of the next frame. Only a long still frame has no
+lines to go by; there one more edge on both links after the acceptance is counted.
+
+Until W-203 every direct frame waited for that second edge, and the copy worker and the swap's completion with it: two pictures were
+never less than two refreshes apart. The first form of the proof (`2939c1471b`) asked for a moved counter at the interrupt. That was
+never true, the wait slept to the next interrupt, and a drag stayed at every second refresh (71.7 pictures a second at 144 Hz). One
+flip in flight is enough for a picture at every refresh, because the wait now ends at the edge and the next flush follows about 1 ms
+later. `machdep.piano_dpu_present_timing` counts how the waits end: `edge_at_once`, `edge_another` (waited for a second interrupt),
+`edge_late_flush` (written too close to the fetch start or behind it), and the looks that said no with the reason: `lines` (no lines
+to go by), `unarmed`, `left` and `right` (that link is not past its start), `pair` (the links are not in phase).
+`edge_last_no_line` and `edge_last_no_step` hold both links' line and counter step at the last no.
+
+An ordinary flip always completed at the acceptance. What is checked after the wait (translation faults, underruns, UBWC errors) is
+therefore seen for the first microseconds of the new frame's fetch only; the rest of that frame is checked with the next flip or by the watch.
 
 A request refused before its flush leaves the display as it was: the frame shown is still served. The exception is a surface that
 an older, unanswered ordinary flush can still put on the panel. That window keeps the lease the request brought, and the answer is
@@ -692,7 +742,7 @@ PianoDpu: slices: serving (refresh fixed, pcc off, panel off)
 ```
 and the survey's repeated samples (add `piano-dpu-repeat=10`) read `60.0.. Hz`. Failure lines: `refresh: 2310 -> 4620 lines (60 Hz,
 ...): ANOMALY: <why>; switched back, verified` then `refresh: off for this boot` (the panel back at 120 Hz): `an INTF underran` or
-`the measured refresh is not the expected one` with the SunUEFI place → the next image adds `piano-dpu-refresh-db=2`; `CTL_FLUSH bit
+`the measured refresh is not the expected one` (those runs drove the DSI shadow at SunUEFI's place, 4 bytes off); `CTL_FLUSH bit
 31 did not clear within 60 ms` → the CTL latch is not what msm says (report the line); `... SWITCHED BACK BUT THAT FAILED TOO` → a
 grey or torn panel until `piano-reset-after`. The touch: with the panel at 60 Hz, `piano-touch=2` keeps reporting (watch it once).
 
@@ -832,8 +882,8 @@ boots, `piano-reset-after`). A startup refusal keeps the boot framebuffer on the
 2. Which pipes, rects, alpha, DSPP in path; INTF compressed width and wide bus? → B1a.
 3. Bank 2: translation on or off, and is it the HLOS's to reprogram under Gunyah (sheng: yes on SM8550)? → B1a survey and B1b startup.
 4. Is TCR2 PASize 36 bits enough, and does the walker accept tables above 4 GiB? → B1b SMMU readback (sheng used 48-bit, tables in RAM).
-5. Exact DSI timing shadow offsets: SunUEFI's patch (base + 0x1ec DB, + 0x1e8 flush) and the downstream list (+ 0x1e8, + 0x1e4,
-   + 0x1ec the TPG FIFO reset) disagree → c0's shadow words, then c1 (`piano-dpu-refresh-db=2` if the default underruns).
+5. Settled 2026-12-31: the DSI timing shadow is + 0x1e8 (DB mode) and + 0x1e4 (flush), + 0x1ec is the TPG FIFO reset; SunUEFI's place was
+   4 bytes off ([dpu-m3.md](dpu-m3.md#runtime-60-90-120-and-144-hz)).
 6. M1 identified the location-9 matrix and correction. The M4 RAM run checks the signed PCC encoding, the white point on both
    halves, and callback delivery on slider and OFF (§8.4).
 7. Does WindowServer accept a refresh change under one advertised timing (frames at 60 while it paces at 120)? → B1c.

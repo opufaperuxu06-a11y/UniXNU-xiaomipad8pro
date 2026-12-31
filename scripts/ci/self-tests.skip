@@ -76,6 +76,7 @@ package/PianoPower/PenCharger/tests/pen_worker_host.cpp # SUITE: package/PianoPo
 package/PianoPower/PenCharger/tests/pin_wake_host.cpp  # SUITE: package/PianoPower/PenCharger/tests/run-pen-host.sh
 package/PianoPower/tests/ports_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/power_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/scm_waitq_host.c            # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/pps_buck_hv2_audit_host.cpp # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/trace_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/ubuntu_charge_host.cpp      # SUITE: package/PianoPower/tests/run-charge-host.sh
@@ -113,6 +114,7 @@ tooling/k27/test-arm64-nojop-unwind.py                 # INPUT: takes a local re
 package/PianoDpu/tests/dpu_idle_host.cpp                # HEADER: DpuDsc.h includes the generated PanelTables.h (tooling/panel/panel-tables.py over data/panel); a standalone host build does not run the generator
 package/PianoDpu/tests/dpu_mode_switch_host.cpp         # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
 package/PianoDpu/tests/dpu_panel_host.cpp               # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
+package/PianoDpu/tests/dpu_panel_wake_host.cpp          # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
 package/PianoDpu/tests/dpu_slice_interactions_host.cpp  # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
 package/PianoDpu/tests/dpu_snapshot_host.cpp            # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
 package/NativeGopDisplay/tests/gop_power_shot_model_host.cpp  # HEADER: DpuDsc.h (via DpuPanel.h) includes the generated PanelTables.h (see package/PianoDpu/tests/dpu_idle_host.cpp)
@@ -175,6 +177,12 @@ package/PianoGunyah/tests/abi_host.cpp                    # ARGS: run by package
 package/PianoGunyah/tests/cpu_qos_host.cpp                # ARGS: run by package/PianoGunyah/tests/run.sh with output directory
 package/PianoGunyah/tests/gunyah_host.cpp                 # ARGS: run by package/PianoGunyah/tests/run.sh with output directory
 package/PianoKeyboard/tests/continuity_host.cpp           # ARGS: run by package/PianoKeyboard/tests/continuity_host.py
+package/PianoKeyboard/tests/devauth_host.c                  # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/qcomtee_host.c                  # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/devauth_image_host.cpp          # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/scm_bridge_host.cpp             # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/devauth_gpu_scm.c               # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/devauth_service_host.cpp        # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
 package/PianoPower/tests/full-stats/smc.cpp               # ARGS: run by package/PianoPower/tests/full-stats/host.py
 package/PianoPower/tests/full-stats/telemetry.cpp         # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/full_history_host.cpp            # ARGS: run by package/PianoPower/tests/full_history_host.py

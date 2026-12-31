@@ -19,7 +19,7 @@ int callPlatformFunction(const char *, bool, PianoDpuFlipRequest *request, void 
     request->result = kPianoDpuFlipFormat;
     return kIOReturnSuccess;
   }
-  base = request->surface;
+  scan(*request, {});
   if (cursorVisible) *static_cast<bool *>(cursorVisible) = visible;
   replayLatch(request->latchUs);
   request->result = kPianoDpuFlipShown;
@@ -34,10 +34,12 @@ int callPlatformFunction(const char *, bool, PianoDpuCursorRequest *cursor, void
     replayLatch(cursor->frame.latchUs);
   return kIOReturnSuccess;
 }
-int callPlatformFunction(const char *, bool, PianoDpuDirectRequest *request, void *selector, void *cursor, void *)
+int callPlatformFunction(const char *, bool, PianoDpuDirectRequest *request, void *selector, void *cursor, void *info)
 {
+  if (!request->flip.surface && reinterpret_cast<uintptr_t>(info) == kPianoDpuFlipKeepFrame)
+    return keepFrame(*request, selector, info);
   assert(reinterpret_cast<uintptr_t>(selector) == kPianoDpuFlipDirect);
-  base = request->flip.surface;
+  scan(request->flip, request->plane);
   if (request->flip.surface) {
     ++directFrames;
     if (cursor) pointer(*static_cast<PianoDpuCursorRequest *>(cursor));

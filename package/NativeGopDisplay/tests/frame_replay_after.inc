@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 uint32_t ioSurfaceID(const IOSurface *surface) { return uint32_t(reinterpret_cast<uintptr_t>(surface)); }
 gopcompose::fliptrace::JobInfo gFlipTraceJob;
-gopcompose::fliptrace::Ring gFlipTrace;
+gopcompose::fliptrace::Ring flipTraceRing, *gFlipTrace = &flipTraceRing;
 uint64_t gFlipTraceDoneEntry = gopcompose::fliptrace::kNoEntry;
 using IOReturn = int;
 constexpr int THREAD_UNINT = 0, THREAD_TIMED_OUT = 1;
@@ -16,7 +16,7 @@ int IOLockSleepDeadline(IOLock *, void *, uint64_t deadline, int)
 {
   if (replaying->scene < replaying->script.size() || !replaying->fSlot.busy) {
     replaying->idle();
-    return 0;
+    return std::exchange(replaying->timeOut, false) ? THREAD_TIMED_OUT : 0;
   }
   replayAdvance(deadline);
   return THREAD_TIMED_OUT;

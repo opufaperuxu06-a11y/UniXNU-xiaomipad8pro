@@ -5,11 +5,15 @@
 extern "C" {
 #endif
 
-// UniXNULog consumes one summary after the picker has released the bus.
-// No report payloads, coordinates, firmware contents or calibration data.
+// UniXNULog and /chosen/piano-menu (UniXNULib patches 0017 and 0019, DarwinBoot patch 0017) consume one summary after the picker has released the bus.
+// No coordinates, firmware contents or calibration data. Of the first report that could not be used, the length and two headers.
 struct panel_summary {
     const char *phase;
-    uint32_t setup_ms, reads, decoded, bad_checksum;
+    uint32_t setup_ms, reads, decoded, bad_checksum, contacts;
+    uint32_t torn;      // of the bad checksums: reports renewed while they were read, and used all the same
+    uint32_t read_us;   // the longest read of a report
+    uint32_t bad_bytes; // the first unusable report: bytes read, its first 8, and the first 8 of the packet in it
+    uint8_t bad_report[8], bad_packet[8];
 };
 extern struct panel_summary piano_panel_summary;
 

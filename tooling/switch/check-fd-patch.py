@@ -189,6 +189,12 @@ def main():
     sm8750_patch = (R / 'firmware/patches/unixnu/0006-UniXNULib-include-sm8750-pogo-backend.patch').read_text()
     pogo_wire_patch = (R / 'firmware/patches/unixnu/0007-UniXNULib-wire-sm8750-pogo-platform.patch').read_text()
     tools_patch = (R / 'firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch').read_text()
+    late_patch = (R / 'firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch').read_text()
+    report_patch = (R / 'firmware/patches/unixnu/0017-UniXNULib-the-menus-input-result.patch').read_text()
+    touch_units = {p.name: p.read_text() for p in sorted((R / 'firmware/bootmenu/touch').glob('*')) if p.suffix in ('.cpp', '.c', '.h')}
+    fields_patch = (R / 'firmware/patches/unixnu/0019-UniXNULib-the-first-bad-report-and-the-cover.patch').read_text()
+    adt = (R / 'firmware/memory/PianoMemoryAdt.inc').read_text()
+    result_patch = (R / 'firmware/patches/darwinboot/0017-DarwinBoot-the-menus-input-result.patch').read_text()
     splash_patch = (R / 'firmware/patches/mu-silicium/0002-minimal-ring-boot-splash.patch').read_text()
     fb_banner_patch = (R / 'firmware/patches/0003-pianoPkg-silent-fastboot-banner.patch').read_text()
     fb_yield_patch = (R / 'firmware/patches/0005-pianoPkg-fastboot-usb-yield.patch').read_text()
@@ -209,6 +215,18 @@ def main():
          '+  Status = uefi_picker_run (' in picker_patch and
          '+  Status = uefi_picker_run_with_sm8750 (' in pogo_wire_patch,
          'picker and SM8750 Pogo platform wired into the UniXNU entry loop'),
+        ('+  if (!BeginPickerPogo (Config->Volume)) {' in late_patch and '-  if (!UniXNUToolsPreparePogo (Config->Volume)) {' in late_patch and
+         'pogo_uefi_session_begin' in late_patch,
+         'the picker is drawn before the keyboard controller is prepared'),
+        ('+  UniXNUMenuInputPublish (TRUE);\n   Status = Loader->Boot (Loader, &Request);\n+  UniXNUMenuInputPublish (FALSE);' in report_patch and
+         'PIANO_MENU_GUID' in report_patch and 'PIANO_MENU_GUID' in result_patch and '+      PianoMenuAdt (' in result_patch and
+         'Request.BootArgs' not in report_patch,
+         'the menu\'s touch and keyboard result goes to macOS in /chosen/piano-menu, not in the boot line'),
+        ('+STATIC CHAR8  mMenuInput[192];' in fields_patch and 'PIANO_MENU_BYTES = 192' in adt,
+         'the menu\'s result fits its slot'),
+        (touch_units and not any(word in text for text in touch_units.values()
+                                 for word in ('kSe2', 'kQup1', 'kSmmu', 'GeniSpi', 'Smmu', 'dc civac')),
+         'the menu\'s touch code uses the TLMM only: no serial engine, no DMA, no SMMU (it stopped a tablet)'),
         ('+  Status = PianoToolsRegister ();' in tools_patch and
          'Status = PianoToolsUnregister ();' in tools_patch and
          'PIANO_FASTBOOT_YIELD_PROTOCOL' in fb_yield_patch and 'FbQuiescePogo ()' in fb_yield_patch,

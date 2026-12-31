@@ -102,6 +102,13 @@ class Substeps(unittest.TestCase):
         making.copied(3)
         self.assertEqual(self.events[-1], ('relocate', 13 * assembly.PAGE, None, 'bytes'))
 
+    def test_clearing_the_space_is_shown_in_bytes(self):
+        making = assembly.Making.__new__(assembly.Making)
+        making.release = types.SimpleNamespace(status=self.report)
+        making.clearing(1 << 30, 40 << 30)
+        self.assertEqual(self.events[-1], ('clear', 1 << 30, 40 << 30, 'bytes'))
+        self.assertIn('1024.0 / 40960.0 MiB', progress.labels(*self.events[-1])[1]['en'])
+
     def test_uefi_modules_are_prefetched_during_download_and_built_offline_with_cancel_support(self):
         import hashlib
         import io
@@ -145,7 +152,7 @@ class Substeps(unittest.TestCase):
 
         # 2) Normal prefetch populates cache/uefi during download, then unpacked() at 65% runs 100% offline.
         prog = assembly.transfer.Progress(None, 'download', 100)
-        rel = types.SimpleNamespace(published=str(pub), shell=None, status=self.report, progress=None, programs=self.root)
+        rel = types.SimpleNamespace(published=str(pub), shell=None, status=self.report, progress=None, programs=self.root, out=self.root / 'out')
         assembly.prefetch_uefi(rel, cache, prog)
         self.assertEqual((prog.total, prog.done), (100 + len(blob), len(blob)))
         self.assertEqual((cache / 'uefi' / blob_sha).read_bytes(), blob)
@@ -170,6 +177,32 @@ class Substeps(unittest.TestCase):
                                   lambda r, own, files, enc: v4(own + b''.join(files))):
             out = assembly.unpacked(rel, cache, self.root / 'work')
         self.assertEqual((out / 'setup' / assembly.release_files.UEFI).read_bytes(), v4(b'own' + blob + blob + stock_blob))
+        self.assertEqual((rel.out / assembly.KEPT_MODULES / blob_sha).read_bytes(), blob)
+
+    def test_one_lost_file_among_many_is_asked_for_again_and_what_arrived_stays(self):
+        """W-469: one reset connection among 175 small files ended an update after 17 minutes."""
+        import hashlib
+        import urllib.error
+        files = [b'module %d' % i for i in range(20)]
+        rows = [(f'https://raw.githubusercontent.com/o/r/c/{i}', hashlib.sha256(b).hexdigest(), len(b)) for i, b in enumerate(files)]
+        release = types.SimpleNamespace(published=None, shell=None, progress=None)
+        asked = []
+
+        def get(broken):
+            def fetch(url, path, track, digest):
+                asked.append(url)
+                if broken(url):
+                    raise urllib.error.URLError(ConnectionResetError(104, 'Connection reset by peer'))
+                path.write_bytes(files[int(url.rsplit('/', 1)[1])])
+            return fetch
+        with mock.patch.object(assembly.transfer, 'get', get(lambda url: url == rows[7][0] and asked.count(url) == 1)):
+            self.assertEqual(assembly.published(release, self.root / 'uefi', rows), files)
+        self.assertEqual((len(asked), asked[-1]), (21, rows[7][0]))
+        asked.clear()
+        with mock.patch.object(assembly.transfer, 'get', get(lambda url: url in (rows[3][0], rows[7][0]))), \
+                self.assertRaisesRegex(OSError, '2 of 20 files did not arrive'):
+            assembly.published(release, self.root / 'second', rows)
+        self.assertEqual(len(list((self.root / 'second').iterdir())), 18)
 
 
 if __name__ == '__main__':

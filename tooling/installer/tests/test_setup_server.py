@@ -10,7 +10,7 @@ import threading
 import time
 from unittest import mock
 
-from tablet_files import Case, Fastboot, Release, Shell, tablet
+from tablet_files import MODULES, Case, Fastboot, Release, Shell, sha, tablet
 import account_recipe
 import boot_slot
 import disks
@@ -778,6 +778,32 @@ class Protocol(Case):
         self.assertNotIn(fake_serial, err['log_tail'])
         self.assertIn('serialno=<redacted>', err['log_tail'])
 
+    def test_a_failure_logs_what_the_kernel_said_of_the_storage(self):
+        t = self.tablet()
+        server, sent = self.server(t)
+        t.dmesg = '\n'.join([
+            '[    0.000000] Kernel command line: root=/dev/sda androidboot.serialno=fixture',
+            *(f'[   20.{n:06d}] sd 0:0:0:0: [sda] tag#{n} old' for n in range(70)),
+            '[   30.000000] input: gpio-keys as /devices/platform/gpio-keys/input/input0',
+            '[  318.900000] ufshcd-qcom 1d84000.ufshc: UPIU TR: 00000000: 01 02 03 04',
+            '[  318.900001] ufshcd-qcom 1d84000.ufshc: No record of pa_err',
+            '[  319.000000] sd 0:0:0:0: [sda] tag#7 FAILED Result: hostbyte=DID_OK driverbyte=DRIVER_OK cmd_age=3s',
+            '[  319.000001] sd 0:0:0:0: [sda] tag#7 Sense Key : Medium Error [current]',
+            '[  319.000002] I/O error, dev sda, sector 12345678 op 0x1:(WRITE) flags 0x0 phys_seg 1 prio class 2',
+            '[  320.000000] Out of memory: Killed process 77 (python3)'])
+        server.fail('download', OSError(5, 'Input/output error'))
+        log = server.log.text()
+        kernel = log[log.index(' KERNEL storage and memory, up 321.50 s\n'):log.index(' ERROR ')].splitlines()[1:-1]
+        self.assertEqual([line[15:] for line in kernel[-4:]], [line[15:] for line in t.dmesg.splitlines()[-4:]])
+        self.assertEqual(len(kernel), setup.KERNEL_LINES)
+        for noise in ('command line', 'gpio-keys', 'UPIU TR', 'No record'):
+            self.assertNotIn(noise, ''.join(kernel))
+        self.assertIn('Input/output error', self.check(sent[-1])['log_tail'])
+        # A kernel log that cannot be read is no second failure.
+        with mock.patch.object(server.probe.channel, 'run', side_effect=RuntimeError('dmesg: not permitted')):
+            server.report_kernel()
+        self.assertIn('KERNEL not read: dmesg: not permitted', server.log.text())
+
     def test_offline_ready_skips_wifi_completely_for_update_and_install(self):
         # 1) Offline update when Shared/RAM cache holds 100% of verified artifacts: no Wi-Fi prompt, no piano-net invocation!
         t_inst = self.installed()
@@ -876,7 +902,8 @@ class Protocol(Case):
         self.assertEqual(screens, ['progress', 'done'])
         self.assertIn('CHECK note auto-update-other-build', server.log.text())
         self.assertFalse(auto_path.exists(), 'auto-update.json must be deleted on first consumption')
-        self.assertEqual([p.relative_to(cache).as_posix() for p in sorted(cache.rglob('*'))], ['uefi', 'uefi/' + 'a' * 64],
+        kept = {'uefi/' + 'a' * 64} | {'uefi/' + sha(data) for data in MODULES}
+        self.assertEqual({p.relative_to(cache).as_posix() for p in cache.rglob('*')}, {'uefi'} | kept,
                          'EFI/UniXNU/Cache must be deleted after update, but for the UEFI modules')
 
     def test_v100_legacy_shared_partition_direct_upgrade_to_v120_bridges_both_esp_and_shared(self):

@@ -750,6 +750,14 @@ volatile uint32_t sm8750_scm_owner = 0;
 // waiter's 30 s bound counts quiet time since the last beat, so a long legitimate secure call keeps its lock.
 extern "C" volatile uint32_t sm8750_scm_beat;
 volatile uint32_t sm8750_scm_beat = 0;
+// The secure world's wait queues: who sleeps in them and whose a wake is, whichever kext fetched it (PianoPower/Sm8750Scm.c, compiled
+// into each).
+extern "C" Sm8750ScmWaitq sm8750_scm_waitq;
+Sm8750ScmWaitq sm8750_scm_waitq = {};
+// PianoScmBridgeOff, On or Unknown (package/include/PianoScmBridge.h): unless off, a secure call's buffer needs a bridge. Set by
+// PianoKeyboard's devauth client and read by the callers that name a buffer, both under the lock above.
+extern "C" volatile uint32_t sm8750_scm_bridged;
+volatile uint32_t sm8750_scm_bridged = 0;
 namespace {
 PIANO_SCM_KERNEL_LOCK(gScmLock, PianoScmTagA830, "PianoA830");
 }  // namespace
@@ -1673,6 +1681,11 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
    * gap, waitsplit, frames and surface-fence lines were readable only with `sysctl -b` (the Step 81 runner read "busy:no-fields"). */
   /* The frames: line in its own function (the kext's 384-byte cap on a frame). */
   if(const int be=sysctlGpuFramesLine(req,line,sizeof line))return be;
+  const int ln=snprintf(line,sizeof line,"lease pages: known %llu compared %llu\n",
+                        (unsigned long long)__atomic_load_n(&native_adreno_lease_pages[0],__ATOMIC_RELAXED),
+                        (unsigned long long)__atomic_load_n(&native_adreno_lease_pages[1],__ATOMIC_RELAXED));
+  if(ln<=0)return EIO;
+  if(const int le=SYSCTL_OUT(req,line,size_t(ln)<sizeof line?size_t(ln):sizeof line-1))return le;
   static const NativeAdrenoSurfaceFenceStats none{};   // before the publish made the table
   const auto *table=__atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE);
   const NativeAdrenoSurfaceFenceStats &sf=table?table->stats:none;

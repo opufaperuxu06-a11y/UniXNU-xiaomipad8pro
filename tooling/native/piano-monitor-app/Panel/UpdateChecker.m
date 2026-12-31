@@ -120,6 +120,19 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
 @implementation ErhaiReleaseEntry
 @end
 
+NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, NSString *installed) {
+    NSString *body = L(@"upgrade.confirmBody");
+    if (offered || state == ErhaiUpdateStateAvailable || !installed.length)
+        return @[L(@"upgrade.confirmTitle"), body, L(@"upgrade.confirmButton")];
+    if (state == ErhaiUpdateStateUpToDate)
+        return @[[NSString stringWithFormat:L(@"upgrade.againTitle"), installed],
+                 [NSString stringWithFormat:L(@"upgrade.againBody"), installed], L(@"upgrade.againButton")];
+    // Not checked since the app started, or no answer: what is installed may be the newest.
+    return @[L(@"upgrade.confirmTitle"),
+             [NSString stringWithFormat:@"%@\n\n%@", [NSString stringWithFormat:L(@"upgrade.unknownBody"), installed], body],
+             L(@"upgrade.confirmButton")];
+}
+
 @implementation ErhaiUpdateController {
     NSString *_currentVersion;
     NSString *_title;
@@ -200,6 +213,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     NSURL *url = [NSURL URLWithString:_endpoint];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"GET";
+    req.timeoutInterval = 10.0;   // the mirrors come after it; the default is 60 s of "checking"
     req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     req.HTTPShouldHandleCookies = NO;
 
@@ -381,6 +395,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     _panel.title = [NSString stringWithFormat:L(@"changelog.title"), _title];
     _panel.minSize = NSMakeSize(420, 320);
     _panel.releasedWhenClosed = NO;
+    _panel.accessibilityIdentifier = @"changelog.window";
 
     NSView *root = _panel.contentView;
     const CGFloat footerH = 68.0;
@@ -428,6 +443,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
                                                   target:self
                                                   action:@selector(triggerOnlineUpgrade:)];
         upgradeBtn.bezelStyle = NSBezelStyleRounded;
+        upgradeBtn.accessibilityIdentifier = @"changelog.upgrade";
         if (@available(macOS 11.0, *)) {
             upgradeBtn.bezelColor = [NSColor controlAccentColor];
         }
@@ -444,6 +460,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
                                                 target:self
                                                 action:@selector(openUpgradeGuide:)];
         guideBtn.bezelStyle = NSBezelStyleRounded;
+        guideBtn.accessibilityIdentifier = @"changelog.guide";
         [guideBtn sizeToFit];
         guideBtn.frame = NSMakeRect(buttonX, 10, guideBtn.frame.size.width + 8, 24);
         guideBtn.autoresizingMask = NSViewMaxXMargin | NSViewMaxYMargin;
@@ -455,6 +472,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
                                                target:self
                                                action:@selector(openReleasesPage:)];
     releasesBtn.bezelStyle = NSBezelStyleRounded;
+    releasesBtn.accessibilityIdentifier = @"changelog.releases";
     [releasesBtn sizeToFit];
     releasesBtn.frame = NSMakeRect(buttonX, 10, releasesBtn.frame.size.width + 8, 24);
     releasesBtn.autoresizingMask = NSViewMaxXMargin | NSViewMaxYMargin;
@@ -497,8 +515,10 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
         [self checkNow];
     }
     [self refreshPanelText];
-    [_panel makeKeyAndOrderFront:nil];
+    _panel.collectionBehavior |= NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
     [NSApp activateIgnoringOtherApps:YES];
+    [_panel makeKeyAndOrderFront:nil];
+    [_panel orderFrontRegardless];   // macOS may refuse the activation
 }
 
 - (void)triggerOnlineUpgrade:(id)sender {

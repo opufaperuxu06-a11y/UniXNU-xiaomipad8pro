@@ -65,6 +65,8 @@ def slots_line(vendor_boot, active='a', android='a', vab=None, whole=None):
 
 
 class Tablet:
+    dmesg = ''
+
     def __init__(self, root):
         self.root = Path(root)
         for path in ('run/piano', 'proc', 'etc', 'dev/disk/by-partlabel', 'store', 'opt/piano'):
@@ -215,6 +217,10 @@ class Shell(LocalSerial):
                 if t.is_held():
                     raise RuntimeError('blockdev: ioctl error on BLKRRPART: Device or resource busy')
                 t.sysfs()
+        elif name == 'cut' and words[-1] == '/proc/uptime':
+            return '321.50'
+        elif name == 'dmesg':
+            return t.dmesg
         elif name == 'sync':
             t.change('sync')
         elif name == 'mkdir':
@@ -382,11 +388,14 @@ def seal_standalone_boot(uefi, output, avb_sources=(), capacity=16384):
 '''
 
 
+MODULES = b'Usb.efi', b'Panel.xml'   # of the UEFI, fetched for it
+
+
 class Release:
     """The parts of a release and of Apple's macOS that the fake assembly makes everything from."""
 
-    def __init__(self, t, version='0.2.0', macos='27.3 (26C1)', system=SYSTEM, records=RECORDS):
-        self.t, self.version, self.macos, self.system, self.records = t, version, macos, system, records
+    def __init__(self, t, version='0.2.0', macos='27.3 (26C1)', system=SYSTEM, records=RECORDS, cover=b'cover image'):
+        self.t, self.version, self.macos, self.system, self.records, self.cover = t, version, macos, system, records, cover
         self.recipes, self.menus = [], []
 
     def boot_tree(self, release, record, before=(), system=None, its_seed=None):
@@ -396,6 +405,11 @@ class Release:
         shutil.rmtree(work, ignore_errors=True)
         (output / 'setup').mkdir(parents=True)
         work.mkdir()
+        fetched = work / 'fetched'
+        fetched.write_bytes(b'collection ' + self.macos.encode())
+        (release.out / assembly.KEPT_MODULES).mkdir(exist_ok=True)
+        for data in MODULES:
+            (release.out / assembly.KEPT_MODULES / sha(data)).write_bytes(data)
         for name, data in (('selector.bin', b'selector'), ('uefi.img', b'uefi' + self.version.encode()), ('apply-update.sh', b'apply ' + self.version.encode()),
                            ('userland-update.tar', b'programs ' + self.version.encode()), ('kernel.adt', test_board_files.release_tree())):
             (output / 'setup' / name).write_bytes(data)
@@ -405,16 +419,22 @@ class Release:
         seed.write_bytes(b'seed')
         reader = types.SimpleNamespace()
 
+        def collection(output, *rest):
+            image = output / 'inputs/firmware' / assembly.COVER   # every module's firmware file, ABSENT's marker where Android has none
+            image.parent.mkdir(parents=True)
+            image.write_bytes(self.cover or assembly.stock_firmware.ABSENT)
+            return kernel
+
         @contextmanager
         def stock(shell):
             yield reader
         files = {'SHA256SUMS': (b'sums ' + self.version.encode(), 0o644)}
-        with mock.patch.multiple(assembly, collection=lambda *a: kernel, driver_files=self.driver_files,
+        with mock.patch.multiple(assembly, collection=collection, driver_files=self.driver_files,
                                  programs=lambda *a: (files, [dict(self.records[0], path='/p', cdhash='22' * 20)])), \
                 mock.patch.multiple(assembly.stock_firmware, stock=stock, installed_set=lambda reader: dict(short_name='os3')), \
                 mock.patch.multiple(assembly.macos_release, release=lambda: self.macos), \
                 mock.patch.multiple(assembly.trust_gate, make_trust=lambda records, base: json.dumps(records).encode()):
-            return assembly.boot_tree(release, output, work, record, its_seed or seed, self.records, APPLE if system else b'apple', None, before, system)
+            return assembly.boot_tree(release, output, work, record, its_seed or seed, self.records, APPLE if system else b'apple', fetched, before, system)
 
     def driver_files(self, kc, reader, known, tree):
         path = tree / 'EFI/UniXNU/firmware/gpu.bin'
@@ -535,4 +555,4 @@ class Case(unittest.TestCase):
         return t
 
 
-__all__ = ['Case', 'NEXT_SYSTEM', 'Release', 'Stop', 'System', 'Tablet', 'identity', 'importlib', 'slots_line', 'tablet', 'assembly', 'sha']
+__all__ = ['Case', 'MODULES', 'NEXT_SYSTEM', 'Release', 'Stop', 'System', 'Tablet', 'identity', 'importlib', 'slots_line', 'tablet', 'assembly', 'sha']

@@ -49,6 +49,7 @@ enum {
     PianoScmTagPower = 0x504f5752u,   // "POWR"
     PianoScmTagVideo = 0x56494445u,   // "VIDE"
     PianoScmTagCdsp = 0x43445350u,    // "CDSP" (PianoCdsp: PAS 18 and 0x25, NPU lane S2)
+    PianoScmTagKeyboard = 0x4b425244u, // "KBRD" (PianoKeyboard: QTEE object calls for the cover's token, SHM bridges)
     PianoScmLockDefaultBoundMs = 30000,
     PianoScmLockReportMs = 1000,
 };
@@ -159,6 +160,27 @@ static inline int piano_scm_lock_take(PianoScmLock *l)
     return answer;
 }
 
+// Takes the lock only if that needs no wait: 1, or 0 when another kext holds it. For a kext whose secure calls come from one thread (the
+// hold mutex is held by a thread that waits in take).
+static inline int piano_scm_lock_try(PianoScmLock *l)
+{
+    if (!l || !l->word || !l->tag || !l->ops || !l->ops->mutex_lock || !l->ops->mutex_unlock) return 0;
+    l->ops->mutex_lock(l->ops->context);
+    uint32_t expected = 0;
+    const int first = !l->holds;
+    const int got = !first || __atomic_compare_exchange_n(l->word, &expected, l->tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED) ||
+                    expected == l->tag;
+    if (got) {
+        l->holds++;
+        if (first) {
+            l->takes++;
+            if (l->ops->held) l->ops->held(l->ops->context, 1);
+        }
+    }
+    l->ops->mutex_unlock(l->ops->context);
+    return got;
+}
+
 // Gives one hold back; the kext's last one frees the word.
 static inline void piano_scm_lock_give(PianoScmLock *l)
 {
@@ -244,6 +266,7 @@ static inline void piano_scm_kernel_report(void *c, uint32_t event, uint32_t oth
                                 piano_scm_kernel_held, piano_scm_kernel_report},                                                  \
                                nullptr, (label), -1}
 static inline int piano_scm_kernel_take(PianoScmKernelLock *k) { return piano_scm_lock_take(&k->lock); }
+static inline int piano_scm_kernel_try(PianoScmKernelLock *k) { return piano_scm_lock_try(&k->lock); }
 static inline void piano_scm_kernel_give(PianoScmKernelLock *k) { piano_scm_lock_give(&k->lock); }
 #endif
 

@@ -8,12 +8,15 @@ struct PanelImage {
     uint32_t size;
 };
 
-// All six TLMM pages are identity mapped in the FD. No clocks, DMA or
-// address-space changes are needed for the serial engine's GPIO pins.
+// All six TLMM pages are identity mapped in the FD. The pins driven by hand
+// need no clocks, no DMA and no change to an address space. Keep it so: the
+// serial engine with its DMA and the SMMU stopped a tablet in the menu
+// (docs/drivers/touch.md section 3).
 struct PanelBus {
     volatile uint32_t *page[pianotouch::kPins];
     void (*barrier)();
     void (*delayUs)(unsigned);
+    uint64_t (*nowUs)();
     int (*transfer)(void *, const uint8_t *, uint8_t *, uint32_t);
     PanelImage csot, boe;
     const pianotouch::Calibration *calibration;

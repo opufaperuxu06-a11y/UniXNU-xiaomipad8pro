@@ -73,7 +73,7 @@ relaunched 6 times in 240 s. Without it and without a display, WindowServer laun
 | `native-gop-display=0` / `=1` | the ADT marker (1 in `configs/k27-gop-display.toml`) | 0: NativeGopDisplay leaves the nub (no display); 1: it takes it even on a node without the marker |
 | `native-gop-display-hz=N` | ADT `refresh-hz`, else 60 | rate told to WindowServer and of the VBL timer (30..240). The panel stays at ABL's 120 Hz |
 | `native-gop-display-120=1` | 0 | the fixed refresh contract (`GopRefresh.h`): the panel's own 120 Hz told through every interface WindowServer reads: the timing element at 120 (or `native-gop-display-hz`), `get_timing_attributes_gated` (27.3 slot 423; the family's answers 1/60 s whatever the mode) at one period as both minimum and maximum, the registry dictionary `IOMFBDisplayRefresh` published from it before the service registers (`setDisplayRefreshProperties`), the VBL tick on absolute deadlines. Logs `refresh contract: 120 Hz ...`; a refused publication falls back to the whole 60 Hz contract. Off: the family's slot and the relative tick, unchanged |
-| `piano-dpu-dyn-refresh=0\|1` | 1 for built-in presentation, 0 for external | On ABI 2 after verified 120 Hz startup, the built-in panel offers 120 and 60 Hz presentation over 120 Hz lit scanout. An external presentation can opt into hardware switching. See [the M3 runtime contract](dpu-m3.md#runtime-60120-hz-pair). |
+| `piano-dpu-dyn-refresh=0\|1` | 0, external presentation only | The built-in panel always offers 60, 90, 120 and 144 Hz on ABI 2 after a verified 120 Hz startup and ignores this argument. An external presentation can opt into the 120/60 Hz hardware pair. See [the M3 runtime contract](dpu-m3.md#runtime-60-90-120-and-144-hz). |
 | `native-gop-display-color-log=1` | 0 | B1 milestone 1 (`GopColorLog.h`): Night Shift's two 27.3 entry points, `set_matrix` (slot 309: location, nine two's-complement S31.32 words, row-major) and `setBrightnessCorrection` (slot 314, 16.16), logged as they change (first 16, then every 100th); both answered `kIOReturnUnsupported` as the family's own do, with or without the argument, so nothing changes for WindowServer |
 | `native-gop-display-shot=1` | 0 | Root-only still capture of the internal panel's scanout backing, via `machdep.native_gop_display_shot` (§9) |
 | `native-gop-display-flip-compressed=1` | 1 | The desktop is UBWC tiles, drawn by the GPU into WindowServer's own `&BGA` surface and decoded by the DPU, with no conversion. Also `machdep.native_gop_flip_compressed`; a value is for the next WindowServer (`GopDesktopTiles.h`: Metal and the display hold one answer for its whole life). `=0`: linear rows at both ends. Default on since 2026-12-27 (pad1 Batch D, filmed: rows 0/300 and tiles 0/301 dark, 305 frames scanned as UBWC, 0 decode errors, decoder `0000103e 00000003 00000001 -> 0000103e 00000004 00000001`). Before PianoDpu programmed MDSS top's UBWC words (`DpuUbwc.h`: bank bit, swizzle, macrotiles, version, logged once as `MDSS UBWC decoder: static … -> …`), compressed frames showed only their constant-colour tiles, the rest black |
@@ -515,7 +515,7 @@ the `damage:` line's frames from their regions and their mean area, the `period`
 
 **Why.** The wallpaper switch flickered with the hardware cursor plane on (pad1, S36p28b, 2026-12-13) and the period's counters could
 not place it: every swap flipped, 0 copies, 0 boot-framebuffer returns, 0 refusals. What they lack is per present. So the built-in
-display keeps a ring of its last 256 presents to PianoDpu, always on, and counts four suspicious events per period. Diagnostics only:
+display keeps a ring of its last 256 presents to PianoDpu, always on, and counts five suspicious events per period. Diagnostics only:
 nothing of it changes what is presented.
 
 **One entry per PianoDpu call that could latch** (a frame offered, the boot framebuffer asked back, a cursor update, the cursor
@@ -534,12 +534,37 @@ other kinds than the previous swap with layer 0 (a second layer arrived; a curso
 completion the surface it replaced was still the one scanned (what WindowServer gets back to draw in: the candidate of the flicker);
 `O` its own frame was (how a flipped swap completes, by design).
 
+**Who drew the surface (W-457).** Each line of a base ends with three GPU fences: `fence=` the one the frame was judged finished by,
+`wrote=` the newest job that writes the surface, asked once the present returned, and `wrote_end=` the same, asked when the next base
+had replaced it and before WindowServer got it back (0: not known, or the surface is still on the panel). The GPU driver knows a writer from
+its submit on. `wrote` or `wrote_end` above `fence` means that the surface was drawn while the panel showed it, so the pipes could read
+it half drawn; the period line counts it once per frame. If a later line shows the same surface with a `fence` not below that writer,
+WindowServer drew its next frame into a surface still on the panel. If there is none, the frame's own work reached the GPU after the
+frame had been judged finished. A half drawn picture or a `res=fault` line with neither is not a matter of fences.
+
+**Swaps that were never shown.** A swap number missing between two lines ended without a picture. The next swap's line names the last
+such swap: `dropped=` its number, `drop_base=` the surface it brought, `drop_t=` when it ended, on the clock of `t=` (`dropped=0`: none).
+
+**A rate change (W-457, tablet 1, 2026-12-31).** Measured at 13 changes: WindowServer draws its first frame into another surface and the
+second into the one the panel still shows, and does not wait for the first to be shown. At 11 changes that surface was written while it
+was on the panel, and 6 ended in a UBWC decode error (`res=fault`), after which PianoDpu put the half drawn frame back. Why WindowServer
+takes the surface for free is not known. Two rules in the driver:
+- `swap_submit` returns only once a frame submitted after the change completed (`SwapChainTimeline::noteRateChange`). WindowServer
+  draws the next frame after that, and the old one is off the panel. The GPU fence wait's guard bounds the wait, once per change. There
+  is none with the display off or before WindowServer's first frame.
+- `clean_queue_gated` lets the family drop no-op swaps only while no swap is in flight. The family compares with the last completed swap,
+  so the second frame, in the surface of the picture before the one in flight, was dropped as a no-op (17 frames in the 13 changes). The
+  dropped swap's wait then ended with the queue idle, and WindowServer drew into the frame on the panel.
+
+Host test: `tests/test_gop_rate_change.py` (`--revision cfab5a44f7` shows both).
+
 **Reading it.** `sudo sysctl machdep.native_gop_flip_trace` prints one line per present, oldest first, after a first line with the
 ring's position and the period's counters; the text is formatted from a copy of the ring, under no lock. In the 10 s block:
 ```
 NativeGopDisplay: flip trace: N presents (N base, N cursor-only, N both, N back to the boot framebuffer, N hides; N not shown), N swap completions;
                   suspicious: N a surface the swap replaced still scanned at its completion, N a second base latched in one frame,
-                  N a cursor flush that took the mixer, N a layer set change (machdep.native_gop_flip_trace)
+                  N a cursor flush that took the mixer, N a layer set change,
+                  N a surface written while it was on the panel (machdep.native_gop_flip_trace)
 ```
 A wallpaper switch with the cursor plane on is read as: the `base` entries around it and their `B`/`F`, whether a `cursor` or `hide`
 entry with `C` sits between two bases, a `Y` on the first present of a swap that brought another layer, and any `R`. The ring holds
@@ -581,6 +606,7 @@ requested interval classes at the 120 Hz ProMotion rates 24/30/40/48/60/80/120, 
 
 **Host tests.** `tests/gop_frame_trace_host.cpp` (which presentations are new), `tests/test_gop_frame_trace.py` (the presenter, the hold,
 the copy thread's loop, the GPU fence and interrupt code and `piano-bench`, end to end over a few scripted frames), `test_gop_swap_wait.py`,
+`test_gop_rate_change.py`,
 `test_gop_vblank_dispatch.py`, and PianoA830's `test_a830clock`, `test_client`, `test_a830dcvs`.
 
 ## 6. Risks

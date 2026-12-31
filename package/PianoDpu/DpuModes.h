@@ -34,6 +34,7 @@ namespace pianodpu {
 namespace modes {
 
 constexpr uint64_t kPixelClockHz = 159667200;   // 576 x 2310 x 120, the same for every mode
+constexpr uint32_t lineNs(unsigned htotal) { return uint32_t(1000000000ull * htotal / kPixelClockHz); }   // htotal per link
 // The 60/120 profiles use the VFP-only path. Fixed 144 needs the MM0 bandwidth vote.
 constexpr unsigned kBootModeHz = 60, kInheritedModeHz = 120, kHighModeHz = 144;
 
@@ -101,6 +102,7 @@ struct ModeCall {
   bool runtime = false;
   bool dynamicReady = false;
   bool nativeReady = false; // the full Piano timing group is available
+  bool held = false;        // no rate is verified: PianoDpu holds the flips until a PianoDpuPanel wake has written the timing again
   unsigned previousHz = 0;  // runtime caller's last published rate
 };
 static_assert(sizeof(ModeCall) == 8 && __builtin_offsetof(ModeCall, previousHz) == 4, "PianoDpuMode call layout");
@@ -132,6 +134,7 @@ struct LinkWords {
   uint32_t hsyncCtl = 0, period = 0, vsyncWidth = 0, dispVStart = 0, dispVEnd = 0, dispHctl = 0;
   uint32_t dsiTotal = 0, dsiActiveH = 0, dsiActiveV = 0;
   uint32_t progFetch = 0;      // INTF_PROG_FETCH_START, 0 with programmable fetch off
+  uint32_t drStart = 0;        // INTF_PROG_DR_START, a line: where the DSI hosts take a new timing, the one the fetch starts on
   uint64_t pixelClockHz = 0;   // htotal x vtotal x hz
 };
 
@@ -218,6 +221,7 @@ inline LinkWords plan(const Geometry &g, const Mode &m)
   w.dsiActiveH = uint32_t(g.dsiHend) << 16 | g.dsiHstart;
   w.dsiActiveV = uint32_t(vactiveEnd) << 16 | uint32_t(vsyncBp);
   w.progFetch = g.fetchLines ? (w.vtotal - g.fetchLines) * w.htotal + 1 + g.fetchOffset : 0;
+  w.drStart = w.vtotal - (g.fetchLines ? g.fetchLines : kModes[1].vfp - 1);
   w.pixelClockHz = uint64_t(w.period) * m.hz;
   return w;
 }
@@ -295,8 +299,9 @@ constexpr unsigned kWordHsyncCtl = 1u << 0, kWordPeriod = 1u << 1, kWordVsyncWid
 // A switch between any two groups (120 and its VFP modes, 144, 90) changes the panel's rate-group registers. The Ubuntu driver writes
 // them in its init after selecting command page 0x10 (FF 10, FB 01 just before; panel-novatek-nt36532.c piano_init_sequence); the
 // stock driver sends the same values as its timing-switch command set in high speed while video runs (oem-refresh.md:
-// DSI_CMD_SET_TIMING_VIDEO_SWITCH, timing-switch-video-command-state dsi_hs_mode). Module order (Ubuntu c82da418, stock): the BOE
-// 35-02-0b (panel ID pin high) writes B2 then B3, the CSOT 42-02-0a B3 then B2. Each entry is a DCS short write with one parameter.
+// DSI_CMD_SET_TIMING_VIDEO_SWITCH, timing-switch-video-command-state dsi_hs_mode). In that set both modules, the BOE 35-02-0b and the
+// CSOT 42-02-0a, take B2 then B3 (qcom,mdss-dsi-timing-switch-video-command of this tablet's stock device tree, every timing); B3 before
+// B2 is the CSOT's init sequence only. Each entry is a DCS short write with one parameter.
 struct DcsWrite {
   uint8_t command, param;
 };
@@ -304,21 +309,12 @@ struct RateGroup {
   DcsWrite w[4];
   unsigned count = 0;
 };
-inline bool sameGroup(const Mode &a, const Mode &b) { return a.b2 == b.b2 && a.b3 == b.b3; }
-inline RateGroup rateGroup(const Mode &m, bool b2First)
-{
-  RateGroup r;
-  r.w[r.count++] = {0xff, 0x10};
-  r.w[r.count++] = {0xfb, 0x01};
-  if (b2First) {
-    r.w[r.count++] = {0xb2, m.b2};
-    r.w[r.count++] = {0xb3, m.b3};
-  } else {
-    r.w[r.count++] = {0xb3, m.b3};
-    r.w[r.count++] = {0xb2, m.b2};
-  }
-  return r;
-}
+constexpr bool sameGroup(const Mode &a, const Mode &b) { return a.b2 == b.b2 && a.b3 == b.b3; }
+inline RateGroup rateGroup(const Mode &m) { return {{{0xff, 0x10}, {0xfb, 0x01}, {0xb2, m.b2}, {0xb3, m.b3}}, 4}; }
+// What the stock driver sends a panel that runs at 60 Hz before it goes to another group (sde_encoder.c, DISP_PEN_CLEAR: the old rate 60,
+// the new one not 120), one vertical blank ahead of the switch: the same three writes in all timings of both modules, in low power mode.
+constexpr RateGroup kLeave60{{{0xff, 0x10}, {0xfb, 0x01}, {0xb2, 0x80}, {}}, 3};
+constexpr bool clearsPen(const Mode &from, const Mode &to) { return from.hz == kBootModeHz && !sameGroup(from, to); }
 
 }  // namespace modes
 }  // namespace pianodpu

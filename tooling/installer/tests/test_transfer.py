@@ -734,6 +734,29 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
         transfer.reset_sticky_mirrors()
         self.assertEqual(transfer.mirror_urls(urls[1], allow_mirrors=True)[0], urls[1])
 
+    def test_a_file_at_a_commit_also_comes_from_jsdelivr_and_a_dead_mirror_is_replaced(self):
+        """W-469: GitHub and its three mirrors all reset the connection; a branch never comes from jsDelivr, which may hold an old one."""
+        commit = '31545f9392d5f5c2acae14cec2fa3a0aa1de51d4'
+        urls = [f'https://raw.githubusercontent.com/org/uefi/{commit}/Drv/Mod {i}.efi'.replace(' ', '%20') for i in range(3)]
+        jsdelivr = [f'https://fastly.jsdelivr.net/gh/org/uefi@{commit}/Drv/Mod%20{i}.efi' for i in range(3)]
+        self.assertIn(jsdelivr[0], transfer.mirror_urls(urls[0], allow_mirrors=True))
+        for other in (urls[0].replace(commit, 'main'), 'https://github.com/org/uefi/releases/download/v1/x.zst'):
+            self.assertFalse([u for u in transfer.mirror_urls(other, allow_mirrors=True) if 'jsdelivr' in u])
+        seen, alive = [], ['https://ghfast.top/']
+
+        def fake_urlopen(request, timeout=120):
+            seen.append(request.full_url)
+            if not request.full_url.startswith(tuple(alive)):
+                raise urllib.error.URLError(ConnectionResetError(104, 'Connection reset by peer'))
+            return self._reply(self.content)
+
+        with mock.patch.object(urllib.request, 'urlopen', fake_urlopen):
+            for i, url in enumerate(urls):
+                transfer.get(url, self.dir / f'm{i}', transfer.Progress(None, 'download', len(self.content)), self.sha256)
+                alive[:] = ['https://fastly.jsdelivr.net/']   # the mirror that served the first file is gone
+        self.assertEqual(seen[:2], [urls[0], f'https://ghfast.top/{urls[0]}'])
+        self.assertEqual(seen[-2:], jsdelivr[1:], 'the third file must go straight to the route that brought the second')
+
     def test_usb_offline_cache_excludes_internal_ufs_mounts_ro_and_verifies_sha256(self):
         sysfs = self.dir / 'sys_block'
         dev_dir = self.dir / 'dev'
@@ -1033,6 +1056,18 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
             self.assertFalse(assembly.offline_ready('update', esp_has_env=False, adopted_system=False, change=False, sums=sums_path))
             (shared_cache / 'installer.img').write_bytes(installer_img)
             self.assertTrue(assembly.offline_ready('update', esp_has_env=False, adopted_system=False, change=False, sums=sums_path))
+            # What the Wi-Fi page says: only what is missing; None when a missing file's size is not known.
+            size = dict(esp_has_env=True, adopted_system=False, change=False, sums=sums_path)
+            self.assertEqual(assembly.missing_bytes('update', **size), 0)
+            collection = shared_cache / 'apple' / build / fake_members['KernelCache']['file']
+            collection.unlink()
+            self.assertEqual(assembly.missing_bytes('update', **size), fake_members['KernelCache']['bytes'])
+            (shared_cache / 'piano-prebuilt-kexts.tar.zst').unlink()
+            self.assertIsNone(assembly.missing_bytes('update', **size))
+            self.assertEqual(assembly.missing_bytes('update', sizes={'piano-prebuilt-kexts.tar.zst': 100}, **size), 100 + fake_members['KernelCache']['bytes'])
+            self.assertIsNone(assembly.missing_bytes('update', sums=self.dir / 'none'))
+            (shared_cache / 'piano-prebuilt-kexts.tar.zst').write_bytes(kexts_zst)
+            collection.write_bytes(fake_members['KernelCache']['_data'])
             # 3) Adopted system requires the 3 TrustCaches too.
             self.assertFalse(assembly.offline_ready('update', esp_has_env=True, adopted_system=True, change=False, sums=sums_path))
             for tc in assembly.TRUST_CACHES:

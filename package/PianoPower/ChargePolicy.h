@@ -331,9 +331,9 @@ typedef struct {
     /* the float voltage; fv_hold: cfg.fv_hot's hold at the warm float (the higher pack within 5 mV of 4060) */
     uint8_t term_hot, fv_hold, cell_hold, charging_done, recharged;
     uint8_t cold_float;   /* cfg.stock_table: the cold float 4500 mV is in force (every sensor <= 16 degC, left at 18) */
-    uint8_t aicl_collapsed, aicl_enabled, restart_aicl;
+    uint8_t aicl_collapsed, aicl_enabled, restart_aicl, hv_aicl_asked;
     uint32_t aicl_floor, aicl_ran_ma;
-    uint64_t aicl_watch_ms, hv_aicl_deadline_ms;
+    uint64_t aicl_watch_ms;
     /* the firmware losing a source the PMIC still sees (#18) */
     uint8_t wedge_checks, wedge_resyncs, wedge_reported, stale_withdraw;
     uint64_t wedge_since_ms;
@@ -365,6 +365,11 @@ typedef struct {
     uint8_t kick_stage, kick_count, kick_result, recover_5v;
     uint64_t kick_ms, kick_idle_ms, kick_resumed_ms;
     int32_t kick_ibat_ma;
+    /* Why the last raised voltage was given up: PIANO_CHG_FALLBACK_* of the decision that did it, with the charger status and the
+     * enable bit it saw (-1 not read). The plan's fallback says READBACK from the next decision on, while 5 V is awaited. */
+    uint64_t hv_left_ms;
+    uint8_t hv_left_why;
+    int8_t hv_left_status, hv_left_enable;
 } PianoChargeState;
 
 #define PIANO_CHG_MAX_WRITES 8

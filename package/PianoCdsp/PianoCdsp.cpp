@@ -59,6 +59,7 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
+#include <PianoScmBridge.h>
 #include "Sm8750Rpmh.h"
 #include "PianoAdsp.h"   // the firmware partition reader PianoAdspFirmware.c provides (piano_fw_*)
 #include "PianoCdspPlan.h"
@@ -705,14 +706,24 @@ void shareGlobalSync() {
         uint64_t regs[4];
         piano_cdsp_share(share, phys, regs);
         cleanToPoc(share, sizeof *share);
-        Sm8750ScmStatus status = Sm8750ScmArgument;
         gGlobalSyncSent = true;
-        secure("share reserved global-sync with CDSP and HLOS", [&](Sm8750SmcResult *r) {
-            status = Sm8750ScmCallIndirect(&gScm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, regs, r);
-            return status;
-        });
-        if (status == Sm8750ScmTimeout || status == Sm8750ScmWaitqError || status == Sm8750ScmIoError) {
-            // Secure world may still hold the request. Keep the one page wired.
+        Sm8750ScmStatus status = Sm8750ScmError;
+        int made = 0;
+        piano_scm_kernel_take(&gScmShared);   // the bridge word must not change between the look and the call
+        const bool done = piano_scm_bridge_around(&gScm, &sm8750_scm_bridged, phys, 4096, [](void *context) {
+            const uint64_t *words = static_cast<const uint64_t *>(context);
+            Sm8750ScmStatus answer = Sm8750ScmArgument;
+            secure("share reserved global-sync with CDSP and HLOS", [&](Sm8750SmcResult *r) {
+                answer = Sm8750ScmCallIndirect(&gScm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, words, r);
+                return answer;
+            });
+            return answer;
+        }, regs, &made, &status);
+        piano_scm_kernel_give(&gScmShared);
+        if (!made) say("global-sync: the argument page has no SHM bridge: not shared");
+        if (!done) {
+            // The secure world may still hold the request or the page's bridge. Keep the one page wired.
+            say("global-sync: the argument page stays wired (status %d)", int(status));
             gPendingGlobalSync = memory;
             return;
         }

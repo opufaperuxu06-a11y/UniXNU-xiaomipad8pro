@@ -447,6 +447,23 @@ struct PresentTiming {
   }
 };
 
+// How the waits of waitDirectLatch ended and why a look at a taken flush was not enough (machdep.piano_dpu_present_timing).
+struct EdgeCounters {
+  enum No : unsigned { noLines, unarmed, left, right, pair, kNos };
+  uint64_t atOnce = 0, another = 0, late = 0, no[kNos]{};
+  uint64_t lines = 0, steps = 0;   // the last no: INTF1's reading in the high half, INTF2's in the low one
+
+  static void add(uint64_t &counter) { __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED); }
+  void begin(bool armed) { if (!armed) add(late); }
+  void end(bool again) { add(again ? another : atOnce); }
+  void refuse(No why, uint32_t a, uint32_t b, uint32_t da, uint32_t db)
+  {
+    add(no[why]);
+    __atomic_store_n(&lines, uint64_t(a) << 32 | b, __ATOMIC_RELAXED);
+    __atomic_store_n(&steps, uint64_t(da) << 32 | db, __ATOMIC_RELAXED);
+  }
+};
+
 // piano-dpu-cadence: what a period of flips showed (the 120 Hz analysis, private notes GPU-120.md: the interval between two latched
 // flips of new surfaces is the presented cadence; the CPU part before the flush decides whether one period of 8.333 ms is enough).
 struct Cadence {
@@ -570,6 +587,7 @@ class Flipper {
   Hw &hw;
   Config cfg;
   PresentTiming presentTiming;
+  EdgeCounters edgeCounters;
   uint64_t irqWaitTimeouts = 0, irqMissedEdges = 0;
   uint32_t framePeriodUs = 0;   // the running frame period when the idle refresh lowered the rate, else 0 (latchLimitUs)
   uint32_t measuredFramePeriodUs = 0;  // slower of the bonded links at the boot survey
@@ -797,6 +815,7 @@ class Flipper {
   // The bonded DSI pair as the direct paths need it (the cursor plane, the direct lease, the RGB scaler): the boot path's CTL drives
   // INTF1 and INTF2 with INTF2 following INTF1, both links carry the same timing and their line counters are within 12 lines. why
   // (optional) receives the first failing word with the word the check wanted.
+  static constexpr unsigned kBondedLines = 12;
   bool bondedDirect(overlay::RouteRefusal *why = nullptr)
   {
     const auto fail = [&](uint32_t read, uint32_t expected) {
@@ -823,7 +842,7 @@ class Flipper {
     if (!(total > kPanelHeight && ra <= total && rb <= total)) return fail(ra > total ? ra : rb, total);
     const unsigned a = ra % total, b = rb % total;
     const unsigned phase = a >= b ? a - b : b - a;
-    if (phase <= 12 || total - phase <= 12) return true;
+    if (phase <= kBondedLines || total - phase <= kBondedLines) return true;
     // The pair's counters advance one line every ~3.6 µs at 120 Hz, so one slow read pair (cpuidle
     // and cpufreq ramps, DDR vote transitions, SMMU-MMIO back-pressure) can stretch the gap between
     // these two reads past a few line times and tip the phase over the bound once. Like the
@@ -833,7 +852,7 @@ class Flipper {
     if (ra2 > total || rb2 > total) return fail(ra2 > total ? ra2 : rb2, total);
     const unsigned a2 = ra2 % total, b2 = rb2 % total;
     const unsigned phase2 = a2 >= b2 ? a2 - b2 : b2 - a2;
-    if (phase2 <= 12 || total - phase2 <= 12) return true;
+    if (phase2 <= kBondedLines || total - phase2 <= kBondedLines) return true;
     return fail(b2, a2);
   }
 
@@ -1068,36 +1087,87 @@ class Flipper {
   }
   uint64_t scalerLatchLimitUs() const
   {
-    // Acceptance can take one frame and the bonded drain can take another.
+    // Acceptance can take one frame and a drain that needs its own edge another.
     constexpr uint32_t inheritedUs = (1000000u + modes::kInheritedModeHz - 1) / modes::kInheritedModeHz;
     const uint32_t measured = measuredFramePeriodUs > inheritedUs ? measuredFramePeriodUs : inheritedUs;
     const uint64_t frames = 2ull * (framePeriodUs > measured ? framePeriodUs + 1 : measured) + 2000;
     const uint64_t configured = latchLimitUs();
     return frames > configured ? frames : configured;
   }
+  // W-203: whether both links have left the frame before a flush. CTL takes a flush at INTF1's programmable fetch start, 67 lines
+  // before the end of a frame, and raises the vsync interrupt there; FRAME_COUNT moves only when the lines wrap (tablet, 2026-12-01:
+  // 3961 of 3995 latches read an unmoved counter, at lines 2246 to 2278). The last line of a picture lies before that start. So a link
+  // has left the old picture when it is past its fetch start, whatever its counter says.
+  // armed: after the flush write both links were seen ahead of their fetch start. The flush was then pending for the whole of the
+  // next fetch on both, wherever in it the hardware takes the program.
+  struct EdgeProof {
+    bool armed = false;
+    unsigned fetch = 0;   // the line both links begin to read the next frame in; 0: this timing has no such line
+    uint32_t frame[2] = {};
+    bool ahead(unsigned line) const { return line + kBondedLines < fetch; }
+    // The lines just before the fetch start prove nothing in any frame: the other link may have taken the program there already.
+    bool passed(unsigned link, unsigned line, uint32_t count) const { return line > fetch || (count != frame[link] && ahead(line)); }
+  };
+  static constexpr uint32_t kEdgeLineUs = 50;   // kBondedLines at 120 Hz are 43 us
+  EdgeProof edgeProof()
+  {
+    EdgeProof p;
+    const unsigned h = intf(1, kIntfHsyncCtl) >> 16, period = intf(1, kIntfVsyncPeriod);
+    if (still.longFrame() || !h || period % h) return p;
+    unsigned start[2];
+    for (unsigned link = 0; link < 2; ++link)
+      start[link] = intf(link + 1, kIntfConfig) & modes::kIntfConfigProgFetchEn ? intf(link + 1, kIntfProgFetch) / h : period / h;
+    if (start[0] != start[1] || start[0] > period / h) return p;
+    p.fetch = start[0];
+    const unsigned a = intf(1, kIntfLineCount), b = intf(2, kIntfLineCount);
+    p.armed = p.ahead(a) && p.ahead(b);
+    p.frame[0] = frames();
+    p.frame[1] = intf(2, kIntfFrameCount);
+    return p;
+  }
+  // CTL_FLUSH reads 0: are both links past the edge that took it? soon (only with a no): the answer is a few lines away.
+  bool edgeProven(const EdgeProof &p, uint32_t left, uint32_t right, bool &soon)
+  {
+    soon = false;
+    const unsigned a = intf(1, kIntfLineCount), b = intf(2, kIntfLineCount);
+    EdgeCounters::No no = EdgeCounters::noLines;
+    if (p.fetch && !p.armed) no = EdgeCounters::unarmed;
+    else if (p.armed) {
+      const bool first = p.passed(0, a, left), second = p.passed(1, b, right);
+      if (first && second) {
+        if (bondedDirect()) return true;
+        no = EdgeCounters::pair;
+      } else {
+        no = first ? EdgeCounters::right : EdgeCounters::left;
+        const auto close = [&](unsigned line) { return !p.ahead(line) || line <= 2 * kBondedLines; };
+        soon = close(a) || close(b);
+      }
+    }
+    edgeCounters.refuse(no, a, b, left - p.frame[0], right - p.frame[1]);
+    return false;
+  }
+  // The wait of a flush that ends a lease or replaces a cursor glyph: until no pipe can still read the frame before it (edgeProof).
+  // A flush written in the lines from just before the fetch start to the end of the frame is armed at the next frame's first lines.
+  // Only a timing without lines to go by (a long still frame) counts one more edge on both links after the acceptance.
   Latch waitDirectLatch(uint64_t limit, uint64_t beforeSeq = 0)
   {
     Latch l;
     const uint64_t start = hw.nowUs();
+    EdgeProof proof = edgeProof();
+    edgeCounters.begin(proof.armed);
     const uint32_t irqWait = latchIrqWaitUs();
     LatchPoll poll = latchPoll();
-    bool accepted = false;
+    bool accepted = false, again = false;
     uint32_t left = 0, right = 0;
     for (;;) {
+      if (!proof.armed) proof = edgeProof();
+      bool soon = false;
       l.flush = hw.rd(path.flushPa());
       const uint64_t now = hw.nowUs();
       l.us = uint32_t(now - start);
       if (!l.flush) {
         const uint32_t a = frames(), b = intf(2, kIntfFrameCount);
-        if (accepted) {
-          // The baseline is taken only after observing CTL acceptance.
-          // A later edge on both links gives the outgoing frame time to drain.
-          const uint32_t da = a - left, db = b - right;
-          if (da && da == db && bondedDirect()) {
-            l.ok = true;
-            return l;
-          }
-        } else {
+        if (!accepted) {
           if (poll.clocks && l.slices) finishLatchPoll(poll, now, now - start >= limit);
           left = a;
           right = b;
@@ -1106,15 +1176,26 @@ class Flipper {
           l.frame = a;   // the acceptance edge, including counter wrap through zero
           l.acceptedFrame = true;
         }
+        const uint32_t da = a - left, db = b - right;
+        if ((!proof.fetch && da && da == db && bondedDirect()) || edgeProven(proof, a, b, soon)) {
+          edgeCounters.end(again);
+          l.ok = true;
+          return l;
+        }
       }
       if (l.us >= limit) {
         if (poll.clocks) invalidateLatchAnchor();
         return l;
       }
-      // After CTL acceptance the existing bonded drain still requires an
-      // additional edge on both links before the outgoing backing can retire.
-      if (poll.clocks && !accepted) waitLatchPoll(l, poll, now, limit - l.us);
-      else waitLatchSlice(l, limit - l.us, irqWait);
+      if (soon || (proof.fetch && !proof.armed)) {
+        const uint64_t rest = limit - l.us;
+        ++l.slices;
+        hw.sleepLatchPollUs(rest < kEdgeLineUs ? uint32_t(rest) : kEdgeLineUs);
+      } else if (poll.clocks && !accepted) waitLatchPoll(l, poll, now, limit - l.us);
+      else {
+        again |= accepted;
+        waitLatchSlice(l, limit - l.us, irqWait);
+      }
     }
   }
 
@@ -1234,7 +1315,7 @@ class Flipper {
     hw.wr(path.flushPa(), flush | cursorMask);
     hw.barrier();
     still.afterFlush();
-    // A second edge drains a replaced glyph before its IOVA can be recycled.
+    // A replaced glyph is drained too before its IOVA can be recycled.
     Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs(), beforeSeq)
                                     : waitLatch(waitMask, beforeSeq);
     l.flushed = true;
@@ -2369,6 +2450,21 @@ class Flipper {
     return r.result;
   }
 
+  // The lease ends and the frame stays (kPianoDpuFlipKeepFrame). No register is written: the pipes go on with the window they have,
+  // and that window's own retain and wiring (surfaceMap) last until a later flush has replaced it, so from here it is an ordinary
+  // flipped frame. Only for a settled one: with a flush unanswered either window can be the one on the panel.
+  uint32_t keepDirect(PianoDpuFlipRequest &r)
+  {
+    r.latchTimeAbs = r.latchSeq = 0;
+    r.latchUs = r.workUs = 0;
+    if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
+    if (!directShown || directUncertain || directFailed || cursorStaged || state != State::ready || rec.suspended() ||
+        slots.shown < 0 || slots.pending >= 0 || !current.surface)
+      return r.result = kPianoDpuFlipOff;
+    directEnded();
+    return r.result = kPianoDpuFlipShown;
+  }
+
   // The flush a producer's lease ends on: drained (waitDirectLatch), none of its stores refused (KernelHw::store: CTL_FLUSH then reads 0
   // with nothing taken), and both pipes read back t's address. The links count on without any of it, and a pipe still scans the window
   // it had: no latch then, for every caller.
@@ -2854,8 +2950,9 @@ class Flipper {
       st.mapUs += hw.nowUs() - t0;
       ++st.maps;
     }
-    const unsigned count = slots.slot[index].pages;
-    if (!hw.surfaceDirectClean(tables.slotL3(index), count, length))
+    // As for any flip: a backing whose pages stayed write-combined since its whole clean needs the barrier alone.
+    const auto action = cleanForFlip(index, r, need, true, !cached, true);
+    if (action == CleanEpoch::Action::refused)
       return rejectDirect(request, s, kPianoDpuFlipClean);
     if (!hw.surfaceDirectProducer(request))
       return rejectDirect(request, s, kPianoDpuFlipFence);
@@ -2898,6 +2995,7 @@ class Flipper {
     }
     latchClean();
     ++st.flips;
+    st.recordCleanShown(action);
     return r.result = kPianoDpuFlipShown;
   }
 
@@ -3390,7 +3488,9 @@ class Flipper {
     giveUp(why);
   }
 
-  CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, const Need &need, bool producerComplete, bool mapped)
+  // leased: a direct frame's clean is of its whole backing and refuses a page that is neither write-back nor write-combined.
+  CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, const Need &need, bool producerComplete, bool mapped,
+                                  bool leased = false)
   {
     const smmu::Slot &slot = slots.slot[s];
     const uint64_t *ptes = tables.slotL3(s);
@@ -3410,7 +3510,8 @@ class Flipper {
     };
     const auto clean = [&](bool wholeBacking) {
       const uint64_t from = hw.nowUs();
-      const bool ok = hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : need.offset, wholeBacking ? backingBytes[s] : need.bytes);
+      const bool ok = leased ? hw.surfaceDirectClean(ptes, slot.pages, backingBytes[s])
+                             : hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : need.offset, wholeBacking ? backingBytes[s] : need.bytes);
       st.cleanUs += hw.nowUs() - from;
       if (ok) ++st.cleans;
       else ++st.cleanFailures;

@@ -265,6 +265,20 @@ class ChargeLink {
     return age <= v.nowMs && v.nowMs - age >= v.chargerPdUpMs;
   }
 
+  // UCSI's source list as this decision's 0x21011 triplets, each at its wire position (an object of another kind stays an empty
+  // slot).
+  static void sourceList(PianoChargeInput &x, const PianoChargeContract &c)
+  {
+    x.pdos = c.pdos < 7 ? c.pdos : 7;
+    for (unsigned i = 0; i < x.pdos; ++i) {
+      const uint32_t raw = c.source_pdo[i];
+      const bool pps = (raw >> 28) == 12, fixed = !(raw >> 30);
+      x.pdo[i][0] = fixed ? ((raw >> 10) & 1023) * 50 : pps ? ((raw >> 8) & 255) * 100 : 0;
+      x.pdo[i][1] = fixed ? x.pdo[i][0] : pps ? ((raw >> 17) & 255) * 100 : 0;
+      x.pdo[i][2] = fixed ? (raw & 1023) * 10 : pps ? (raw & 127) * 50 : 0;
+    }
+  }
+
   static void fill(PianoChargeInput &x, const PianoMca &m, const LinkView &v, bool ownBusGuard = false,
                    bool limitPpsRange = false)
   {
@@ -312,6 +326,11 @@ class ChargeLink {
     const bool noSource = v.port && v.port->ok && !v.port->sourceSeen;
     const bool held = v.contract && (noSource ? piano_contract_status_fresh(v.contract, v.nowMs)
                                               : piano_contract_status_held(v.contract, v.nowMs));
+    // W-432: the firmware's list was read and is empty, and UCSI gave the source's own (ChargeContract.h, pdo_ask). It stands in for
+    // 0x21011 in this decision, by wire position: the 5 V row, a PPS contract at 5 V and the 9 V request all look their object up here.
+    const bool ownList = held && v.contract->valid && v.contract->pdo_origin == PIANO_CONTRACT_PDO_UCSI && v.contract->pdo_ask &&
+                         has(McaPdos) && !x.pdos;
+    if (ownList) sourceList(x, *v.contract);
     if (held && (x.valid & PIANO_CHG_IN_TYPE)) x.type = sourceType(x.type, peripheralPartner(*v.contract));
     if (v.contract) {
       x.contract_notify_pending = v.contract->notify_pending && !held;
@@ -378,7 +397,8 @@ class ChargeLink {
           }
         }
       }
-      if (fixed5 && has(McaPdState) && m.value[McaPdState] == 2 &&
+      // With the source's own list UCSI alone proves the PD session; the firmware side that gave no list may not report its state.
+      if (fixed5 && (ownList || (has(McaPdState) && m.value[McaPdState] == 2)) &&
           (!has(McaType) || x.type == PIANO_CHG_T_UNKNOWN || x.type == PIANO_CHG_T_FLOAT ||
            x.type == PIANO_CHG_T_TYPEC || x.type == PIANO_CHG_T_DCP)) {
         x.type = c.protocol == PIANO_CONTRACT_PPS ? PIANO_CHG_T_PPS : PIANO_CHG_T_PD;
@@ -633,6 +653,19 @@ class ChargeLink {
                        plan.why_off != PIANO_CHG_OFF_ADMIN && plan.why_off != PIANO_CHG_OFF_PAUSE);
   }
 
+  // The bus follows our fixed voltage request within milliseconds, and this PPM announces nothing: the contract in hand is then the
+  // one from before it, and the policy waits on it. True once for each charger read cycle that shows the difference; the owner
+  // reads the contract then and not at its next status poll, up to 5 s later (2026-12-31: 5 s at 5 V, 5 s at 500 mA after an ask).
+  bool contractBehindBus(const PianoMca &m, const PianoChargeContract &c)
+  {
+    if (m.cycles == behindCycles_ || !c.valid || c.protocol != 1 || !piano_mca_has(&m, McaBusVoltage)) return false;
+    if (st.volt_set_prop != PIANO_CHG_PD_FIXED || st.volt_set_value != st.volt_want_value) return false;
+    const int32_t bus = m.value[McaBusVoltage] / 1000;
+    if (bus < 4000 || (bus >= 6000) == (c.mv >= 6000)) return false;
+    behindCycles_ = m.cycles;
+    return true;
+  }
+
   // Check before sending, and on every UCSI reply during mode 2 PPS. A
   // notification and its CCI read can arrive before the next decision.
   bool checkContract(PianoMca &m, const PianoChargeContract &c, uint64_t now)
@@ -859,7 +892,7 @@ class ChargeLink {
   struct Pending {uint32_t property = 0, value = 0, cycle = 0; bool armed = false;};
   struct Shown {uint8_t cls = 0xff, hv = 0xff, charge = 0xff, why = 0xff, hold = 0xff; uint32_t icl = 0, fcc = 0;};
   uint32_t lastCycles_ = 0, answersAtDecision_ = 0, boardLinks_ = 0;
-  uint32_t contractGeneration_ = 0;
+  uint32_t contractGeneration_ = 0, behindCycles_ = 0;
   bool contractWasFresh_ = false, ppsContractRevoked_ = false;
   bool force_ = false, disableObligation_ = false;
   int8_t cableCc_ = -1, cableVbus_ = -1, ucsiSink_ = -1;

@@ -2405,7 +2405,7 @@ static void testPresentTiming()
   timing.observedUs = 0;
   r.dpu.frameCount = r.dpu.rightFrameCount = UINT32_MAX;
   const auto bonded = r.f.flushTo(r.f.current, r.f.path.flushMask);
-  CHECK(bonded.ok && bonded.acceptedFrame && bonded.frame == 0 && r.dpu.frameCount == 1);
+  CHECK(bonded.ok && bonded.acceptedFrame && bonded.frame == 0 && r.dpu.frameCount == 0);
   CHECK(timing.late[0] == 1 && !timing.late[1] && !timing.latchTimeouts);
 
   timing.pending = true;
@@ -2487,7 +2487,7 @@ static void testLatchTimer()
   begin();
   const uint32_t before = r.dpu.frameCount;
   CHECK(r.f.flushTo(Target{}, r.f.path.flushMask).ok && coarse());
-  CHECK(uint32_t(r.dpu.frameCount - before) == 2);   // bonded retire needs acceptance and drain
+  CHECK(uint32_t(r.dpu.frameCount - before) == 1);   // the edge that takes it retires the frame before it (testDirectEdge)
   begin();
   r.dpu.rightStalled = true;
   CHECK(!r.f.flushTo(Target{}, r.f.path.flushMask).ok && coarse());
@@ -2499,6 +2499,212 @@ static void testLatchTimer()
   CHECK(submit().ok && r.hw.latchSleeps.empty());    // unsupported timing uses the old poll
   std::printf("PianoDpu latch timer, 64 flips: polls %u -> %u, worst wake lag %u -> %u us, IRQ waits %u -> %u\n",
               baseline[0], adaptive[0], baseline[1], adaptive[1], irqBaseline[0], irqAdaptive[0]);
+}
+
+// The bonded pair as it scans, INTF2 lag lines behind INTF1 (negative: ahead). The model's frame start (the flush is taken, then the
+// interrupt) is INTF1's programmable fetch start, and FRAME_COUNT moves where the lines wrap, 67 lines later: as the tablet reads.
+struct Scan {
+  static constexpr int kLines = 2310, kFetch = 2243, kEdge = kFetch + 1;   // the start is one pixel into its line
+  int lag = 0, edge = kEdge;
+  bool readsTotal = false;                  // line 0 reads as the total of the frame that ended (live, 2026-12-13)
+  std::function<void(uint64_t)> before{};   // a register read about to happen (what can come between two of them)
+  int64_t written[2] = {}, stands = -1;     // where each link was at the last flush write; where a standing INTF2 is
+  Rig &r;
+  explicit Scan(Rig &rig, bool fetch = true) : edge(fetch ? kEdge : 0), r(rig)
+  {
+    r.hw.observeWrite = [this](uint64_t pa, uint32_t) {
+      if (pa == DpuModel::kFlush) written[0] = at(0), written[1] = at(1);
+    };
+    r.hw.observeRead = [this](uint64_t pa, uint32_t v) {
+      for (unsigned link = 0; link < 2; ++link) {
+        const uint64_t intf = kMdp + kIntfBase + (link + 1) * kIntfStride;
+        if (pa != intf + kIntfLineCount && pa != intf + kIntfFrameCount) continue;
+        if (before) before(pa);
+        const int64_t now = at(link);
+        if (pa == intf + kIntfFrameCount) return uint32_t(now / kLines);
+        return uint32_t(readsTotal && now % kLines == 0 ? kLines : now % kLines);
+      }
+      return v;
+    };
+  }
+  // A link's place in lines since frame 0.
+  int64_t at(unsigned link)
+  {
+    if (link && r.dpu.rightStalled && stands >= 0) return stands;
+    const int64_t since = int64_t(r.hw.now + r.hw.frameUs - r.hw.nextFrame) * kLines / r.hw.frameUs;
+    const int64_t place = int64_t(r.dpu.frameCount - (edge ? 1 : 0)) * kLines + edge + since - (link ? lag : 0);
+    if (link) stands = place;
+    return place;
+  }
+  int line() { return int(at(0) % kLines); }
+  uint64_t sinceEdge() const { return r.hw.now + r.hw.frameUs - r.hw.nextFrame; }
+  void to(int target)   // the next time INTF1 is at that line
+  {
+    do r.hw.advance(1);
+    while (line() != target);
+  }
+  // Every fetch start a link had not reached at the flush write and that took the flush is behind it.
+  bool gone(unsigned link, unsigned edges = 1)
+  {
+    const int start = edge ? kEdge : 0;
+    const int64_t first = (written[link] - start) / kLines * kLines + kLines + start;
+    return at(link) >= first + int64_t(edges - 1) * kLines;
+  }
+};
+
+// W-203: a direct frame retires the one before it at the edge that takes it, when that edge proves it.
+static void testDirectEdge()
+{
+  constexpr int kFetch = Scan::kFetch;
+  const auto rig = [](Rig &r, bool fetch = true, unsigned hz = 120) {
+    directCrossbar(r);
+    CHECK(r.ready());
+    const unsigned h = hz == 144 ? 480 : 576;
+    r.hw.frameUs = 1000000 / hz;
+    for (unsigned link : {1u, 2u}) {
+      const uint64_t intf = kMdp + kIntfBase + link * kIntfStride;
+      r.dpu.regs[intf + kIntfHsyncCtl] = h << 16 | (r.dpu.regs[intf + kIntfHsyncCtl] & 0xffff);
+      r.dpu.regs[intf + kIntfVsyncPeriod] = h * Scan::kLines;
+      r.dpu.regs[intf + kIntfProgFetch] = kFetch * h + 1;
+      r.dpu.regs[intf + kIntfConfig] = fetch ? modes::kIntfConfigProgFetchEn : 0;
+    }
+    r.hw.advance(2 * r.hw.frameUs);
+  };
+  struct Result { bool ok; unsigned edges; Latch latch; };
+  const auto flush = [](Rig &r) {
+    const uint32_t before = r.dpu.frameCount;
+    const Latch l = r.f.flushTo(r.f.current, r.f.path.flushMask);
+    CHECK(!l.ok || (l.acceptedFrame && (!r.hw.irq || (l.latchSeq && l.latchTimeAbs))));
+    return Result{l.ok, r.dpu.frameCount - before, l};
+  };
+  for (unsigned hz : {120u, 144u})
+    for (bool irq : {true, false})
+      for (int lag : {0, 5, 12, -5, -12})
+        for (int at : {0, 3, 100, 1200, 2218, 2230, 2231, 2240, 2243, 2244, 2250, 2300, 2309}) {
+          Rig r;
+          r.hw.irq = irq;
+          rig(r, true, hz);
+          Scan scan(r);
+          scan.lag = lag;
+          scan.readsTotal = at & 1;
+          scan.to(at);
+          const Result got = flush(r);
+          // Just before the start that takes it one link may have begun its next frame already: that frame has to end too. A flush
+          // written behind the start waits for the next one like any other.
+          const bool close = at <= kFetch && (at > at - lag ? at : at - lag) + 12 >= kFetch;
+          CHECK(got.ok && got.edges == (close ? 2u : 1u));
+          CHECK(scan.gone(0, got.edges) && scan.gone(1));
+          if (irq) CHECK(scan.sinceEdge() <= 100 && got.latch.latchSeq + got.edges == r.hw.vsyncSeq + 1);   // the edge that took it
+          CHECK(r.f.edgeCounters.atOnce + r.f.edgeCounters.another == 1 && !r.f.edgeCounters.no[EdgeCounters::pair]);
+        }
+  // Without programmable fetch the pipes read ahead only from the edge on: any line but the frame's last ones will do.
+  for (auto [at, edges] : {std::pair{2290, 1u}, std::pair{2300, 2u}}) {
+    Rig r;
+    rig(r, false);
+    Scan scan(r, false);
+    scan.to(at);
+    const Result got = flush(r);
+    CHECK(got.ok && got.edges == edges);
+  }
+  // The hardware passes one fetch start: the program is taken at the next, and so is the proof. INTF2 may still end the old picture
+  // when INTF1 takes it, though its counter has moved since the flush.
+  for (bool irq : {true, false})
+    for (int lag : {0, 5, 12, -12}) {
+      Rig r;
+      r.hw.irq = irq;
+      rig(r);
+      Scan scan(r);
+      scan.lag = lag;
+      scan.to(100);
+      r.dpu.stallFrames = 1;
+      const Result got = flush(r);
+      CHECK(got.ok && got.edges == 2 && scan.gone(0, 2) && scan.gone(1, 2));
+    }
+  // Either link short of its fetch start, or on the line it begins in, is a no, and the next look is near.
+  for (auto [lag, line, proven] : {std::tuple{-12, 2235, false}, std::tuple{12, 2250, false}, std::tuple{0, 2243, false}, std::tuple{0, 2244, true},
+                                   std::tuple{12, 2256, true}}) {
+    Rig r;
+    rig(r);
+    Scan scan(r);
+    scan.lag = lag;
+    scan.to(100);
+    const auto proof = r.f.edgeProof();
+    scan.to(line);
+    bool soon = false;
+    CHECK(proof.armed && r.f.edgeProven(proof, r.f.frames(), r.f.intf(2, kIntfFrameCount), soon) == proven && soon == !proven);
+  }
+  // CTL_FLUSH reads 0 though no edge has come: nothing is proven before one does.
+  {
+    Rig r;
+    rig(r);
+    Scan scan(r);
+    scan.to(100);
+    const auto counters = r.hw.observeRead;
+    r.hw.observeRead = [&](uint64_t pa, uint32_t v) { return pa == DpuModel::kFlush ? 0u : counters(pa, v); };
+    const uint32_t before = r.dpu.frameCount;
+    CHECK(r.f.flushTo(r.f.current, r.f.path.flushMask).ok && r.dpu.frameCount - before == 1 && scan.gone(0) && scan.gone(1));
+    CHECK(r.f.edgeCounters.no[EdgeCounters::left] == 1 && r.f.edgeCounters.another == 1);
+  }
+  // A link that stands, or a pair that is not in step, proves nothing.
+  for (bool stalled : {true, false}) {
+    Rig r;
+    rig(r);
+    Scan scan(r);
+    scan.to(100);
+    if (stalled) (void)scan.at(1), r.dpu.rightStalled = true;
+    else scan.lag = 20;
+    CHECK(!flush(r).ok);
+    CHECK(r.f.edgeCounters.no[stalled ? EdgeCounters::right : EdgeCounters::pair] && !r.f.edgeCounters.atOnce && !r.f.edgeCounters.another);
+    if (stalled) CHECK(uint32_t(r.f.edgeCounters.lines) == 100 && !uint32_t(r.f.edgeCounters.steps));
+  }
+  // The long still frames have no line a flush can be placed by, and two links that begin their fetch apart have no common one.
+  {
+    Rig r;
+    rig(r);
+    Scan scan(r);
+    scan.to(100);
+    CHECK(r.f.edgeProof().armed);
+    r.f.still.stretched = true;
+    CHECK(!r.f.edgeProof().armed && !r.f.edgeProof().fetch);
+    r.f.still.stretched = false;
+    r.dpu.regs[kMdp + kIntfBase + 2 * kIntfStride + kIntfProgFetch] -= 576;
+    CHECK(!r.f.edgeProof().armed && !r.f.edgeProof().fetch);
+    const Result got = flush(r);
+    CHECK(got.ok && got.edges == 2 && r.f.edgeCounters.no[EdgeCounters::noLines] == 1 && r.f.edgeCounters.late == 1);
+  }
+  // A drag: three surfaces, each asked for when the one before it is answered, 2 ms of work before each. One picture every refresh,
+  // and the surface before it is its producer's again within 0.1 ms of the edge that replaced it.
+  for (unsigned hz : {120u, 144u})
+    for (int lag : {0, 12, -12}) {
+      Rig r;
+      rig(r, true, hz);
+      r.f.cfg.directScanout = true;
+      Scan scan(r);
+      scan.lag = lag;
+      constexpr uint64_t bytes = kSplashStride * kPanelHeight;
+      FakeSurface surfaces[3] = {{0x8c3000000ull, bytes}, {0x8d3000000ull, bytes}, {0x8e3000000ull, bytes}};
+      for (auto &surface : surfaces) {
+        auto q = directRequest(r, &surface);
+        CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown);
+      }
+      const uint32_t before = r.dpu.frameCount;
+      uint64_t seq = 0;
+      for (unsigned i = 0; i < 120; ++i) {
+        r.hw.advance(2000);
+        auto q = directRequest(r, &surfaces[i % 3]);
+        CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown);
+        CHECK(surfaces[i % 3].lease.references == 1 && !surfaces[(i + 2) % 3].lease.references);
+        CHECK(scan.sinceEdge() <= 100 && q.flip.latchTimeAbs == r.hw.nextFrame - r.hw.frameUs && q.flip.latchFrame == r.dpu.frameCount - 1);
+        if (i) CHECK(q.flip.latchSeq == seq + 1);
+        seq = q.flip.latchSeq;
+      }
+      CHECK(r.dpu.frameCount - before == 120);
+      auto shadow = directRequest(r, nullptr);
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+      CHECK(!r.f.edgeCounters.another && r.f.edgeCounters.atOnce >= 120);
+    }
+  std::puts("PianoDpu direct edge: 120 pictures in 120 refreshes at 120 and 144 Hz, the counter behind the fetch start, the pair's phase, "
+            "a missed edge and a standing link");
 }
 
 static void testRgbScaler()
@@ -2659,7 +2865,7 @@ static void testRgbScaler()
   CHECK(pending.dpu.act(0, kYStride0) == again.rowBytes && !pending.hw.said("the active RGB scaler state was lost"));
   pending.f.revert("model done");
 
-  // CTL accepts at the next edge. Bonded scanout needs the edge after that.
+  // The hardware passes one edge and takes the flush at the one after it: later than the latch limit of a plain flip.
   for (bool underrun : {false, true}) {
     Rig late;
     directCrossbar(late);
@@ -2671,6 +2877,7 @@ static void testRgbScaler()
     CHECK(late.f.scalerLatchLimitUs() == 19000);
     late.hw.advance(late.hw.nextFrame - late.hw.now - 5000);
     late.dpu.underrunNext = underrun;
+    late.dpu.stallFrames = 1;
     auto down = request({3600, 2400});
     const auto flushes = late.dpu.flushWrites;
     CHECK(late.f.requestScale(down, false) == kPianoDpuFlipShown);
@@ -3010,6 +3217,45 @@ static void testDirectLeaseHandoff()
   CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && a.lease.drops == 1 && b.lease.drops == 1);
 }
 
+// The lease alone ends (kPianoDpuFlipKeepFrame, a refresh-rate change): no register is written, the frame stays on the panel, and its
+// window keeps the surface retained and mapped by itself until a later flush has replaced it. A frame not settled is refused as it is.
+static void testDirectKept()
+{
+  Rig r;
+  CHECK(r.ready());
+  directCrossbar(r);
+  r.f.cfg.directScanout = true;
+  constexpr uint64_t bytes = kSplashStride * kPanelHeight;
+  FakeSurface a(0x8d3000000ull, bytes), b(0x8e3000000ull, bytes), c(0x8d8000000ull, bytes);
+  PianoDpuFlipRequest keep{};
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipOff);   // no direct frame: the caller must not take the boot framebuffer for one
+  auto first = directRequest(r, &a), next = directRequest(r, &b), shadow = directRequest(r, nullptr);
+  CHECK(r.f.requestDirect(first) == kPianoDpuFlipShown && a.lease.references == 1);
+  const uint64_t writes = r.dpu.writes.size(), toBoot = r.f.st.toBoot;
+  const auto shown = r.f.current;
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown && r.dpu.writes.size() == writes && r.f.st.toBoot == toBoot);
+  CHECK(!a.lease.references && a.lease.drops == 1 && !r.f.directBusy() && a.refs == 1);
+  CHECK(shown.surface && flip::sameTarget(shown, r.f.current) && r.f.slots.shown >= 0);
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipOff);
+  // The producer has let go of the surface; the pipes go on fetching it without a fault until the next frame is there.
+  for (unsigned i = 0; i < 4; ++i) r.hw.advance(9000);
+  r.f.watch();
+  CHECK(a.refs == 1 && flip::sameTarget(shown, r.f.current) && !r.f.st.withdrawn && r.f.state == flip::State::ready);
+  CHECK(r.f.requestDirect(next) == kPianoDpuFlipShown && b.lease.references == 1 && a.refs == 1);
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown && !b.lease.references);
+  auto ordinary = req(&c);
+  CHECK(r.f.request(ordinary) == kPianoDpuFlipShown);   // an ordinary flip replaces it as well
+  auto back = req(nullptr);
+  CHECK(r.f.request(back) == kPianoDpuFlipShown && !r.f.current.surface);
+  // A flush with no answer: either window can be on the panel, so both leases stay until the shadow is there.
+  CHECK(r.f.requestDirect(first) == kPianoDpuFlipShown);
+  r.hw.beforeFrame = [&] { b.lease.effective = false; };
+  CHECK(r.f.requestDirect(next) == kPianoDpuFlipIndeterminate);
+  r.hw.beforeFrame = {};
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipOff && r.f.directBusy() && a.lease.references == 1 && b.lease.references == 1);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.lease.references && !b.lease.references);
+}
+
 static void testDirectTimeoutAndReset()
 {
   const uint64_t bytes = kSplashStride * kPanelHeight;
@@ -3247,6 +3493,77 @@ static void testDirectMappingCache()
     r.f.revert("model done");
     CHECK(!a.refs && !b.refs && !c.refs && !d.refs && !e.refs && !f.refs && !r.hw.liveCookies);
   }
+}
+
+// The clean of a direct frame (GitHub #29): between the GPU's fence and the flush, so its time is taken from the frame. A backing
+// whose pages stay write-combined is cleaned once, as in an ordinary flip and with the same epoch. Everything else as before: whole.
+static void testDirectCleanOnce()
+{
+  const uint64_t bytes = kSplashStride * kPanelHeight;
+  Rig r;
+  CHECK(r.ready());
+  directCrossbar(r);
+  r.f.cfg.directScanout = true;
+  r.f.sharedContext = r.hw.sharedSmmu = true;
+  FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes), c(0x8e3000000ull, bytes);
+  FakeSurface *surfaces[3] = {&a, &b, &c};
+  uint64_t frames = 0;
+  // One frame of the swapchain; what it took from the fence to the flush.
+  const auto show = [&](FakeSurface *target) {
+    auto request = directRequest(r, target);
+    CHECK(r.f.requestDirect(request) == kPianoDpuFlipShown);
+    CHECK(r.f.st.flips == ++frames && frames == r.f.st.cleanInits + r.f.st.cleanSkips + r.f.st.cleanFull);
+    return request.flip.workUs;
+  };
+  uint32_t first = 0;
+  for (FakeSurface *s : surfaces) first = show(s);
+  CHECK(r.f.st.cleans == 3 && r.f.st.cleanInits == 3 && r.hw.walks == 3 && r.hw.cleanBytes == bytes && !r.hw.cleanOffset);
+  const uint64_t cleanUs = r.f.st.cleanUs;
+  CHECK(cleanUs >= 300 && first >= 100);   // the model's clean is 100 us
+  for (unsigned n = 0; n < 30; ++n) CHECK(show(surfaces[n % 3]) < 100);
+  CHECK(r.f.st.cleans == 3 && r.f.st.cleanSkips == 30 && r.hw.walks == 3 && r.f.st.cleanUs == cleanUs);
+
+  // The kernel changed an attribute: that window is mapped anew, read once and cleaned whole, the others are not.
+  a.setCacheable(0, 1, true);
+  a.setCacheable(0, 1, false);
+  for (unsigned n = 0; n < 6; ++n) show(surfaces[n % 3]);
+  CHECK(r.f.st.cleans == 4 && r.f.st.cleanInits == 4 && r.f.st.cleanSkips == 35 && r.hw.walks == 4);
+  // One cacheable page: cleaned whole for every frame, read once.
+  a.setCacheable(7, 1, true);
+  for (unsigned n = 0; n < 6; ++n) show(surfaces[n % 3]);
+  CHECK(r.f.st.cleans == 6 && r.f.st.cleanInits == 5 && r.f.st.cleanFull == 1 && r.f.st.cleanSkips == 39 && r.hw.walks == 5);
+  CHECK(r.hw.cleanBytes == bytes && r.f.st.cleanReasons[unsigned(CleanReason::attributes)] == 1);
+  // No answer from the kernel, or another cache mode: nothing is known of the window, cleaned for every frame.
+  const uint64_t generation = b.generation;
+  for (unsigned i = 0; i < 2; ++i) {
+    if (i) b.cacheMode = 0;
+    else b.generation = 0;
+    const uint64_t cleans = r.f.st.cleans, full = r.f.st.cleanFull;
+    for (unsigned n = 0; n < 3; ++n) {
+      show(&b);
+      show(&c);
+    }
+    CHECK(r.f.st.cleans == cleans + 3 && r.f.st.cleanFull == full + 3);
+    b.generation = generation;
+  }
+  b.cacheMode = kSurfaceWriteCombined;
+  show(&b);   // known again only after a clean of its own
+  CHECK(r.f.st.cleanInits == 6);
+  // An ordinary flip and a direct frame of the same window share what is known of it.
+  auto shadow = directRequest(r, nullptr);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+  const uint64_t cleans = r.f.st.cleans;
+  auto ordinary = req(&c);
+  CHECK(r.f.request(ordinary, true) == kPianoDpuFlipShown);
+  ++frames;
+  CHECK(r.f.st.cleans == cleans);
+  show(&b);   // the return to the shadow let go of b's window: mapped and cleaned again
+  show(&c);
+  CHECK(r.f.st.cleans == cleans + 1);
+  r.f.revert("model done");
+  CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies);
+  printf("PianoDpu direct clean: a write-combined backing once, %llu of %llu frames with the barrier alone\n",
+         (unsigned long long)r.f.st.cleanSkips, (unsigned long long)frames);
 }
 
 // A direct cache hit on a window still pending or held by an ordinary flip's unanswered flush: any refusal keeps the window
@@ -3636,6 +3953,7 @@ static void testDirectRefusedBeforeFlush()
       FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes), c(0x8e3000000ull, bytes);
       auto qa = directRequest(r, &a), qb = directRequest(r, &b), qc = directRequest(r, &c), shadow = directRequest(r, nullptr);
       if (refusal == Refusal::clean || refusal == Refusal::fence || refusal == Refusal::stale) {   // b cached
+        b.cacheMode = 0;   // cleaned for every frame: the refusal comes at that clean
         auto cached = req(&b);
         CHECK(shown ? r.f.requestDirect(qb) == kPianoDpuFlipShown : r.f.request(cached) == kPianoDpuFlipShown);
       } else if (refusal == Refusal::evict) {   // b cached with another backing: it goes before the new one is mapped
@@ -4814,10 +5132,18 @@ static void testCursorJoinedDrag()
   FakeSurface a(testram::kWindowStretch + 0x6000000, 65536), b(testram::kWindowStretch + 0x8000000, 65536);
   auto move = cursorReq(&a);
   CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
+  Scan scan(r, false);
+  const auto placed = r.hw.observeWrite;
+  r.hw.observeWrite = [&](uint64_t pa, uint32_t v) {
+    if (pa == DpuModel::kFlush) scan.to(2305);   // too late for a proof at the edge that takes it: the time is that edge's all the same
+    placed(pa, v);
+  };
+  scan.to(100);
   const auto edge = r.hw.nextFrame;
   move = cursorReq(&b);
   CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
   CHECK(move.frame.latchTimeAbs == edge && move.frame.latchSeq + 1 == r.hw.vsyncSeq);
+  r.hw.observeWrite = placed;
   r.hw.irqDead = true;
   ++move.x;
   CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown && !move.frame.latchTimeAbs && !move.frame.latchSeq);
@@ -5261,16 +5587,16 @@ static void testDirectReturnFault()
   auto qa = directRequest(r, &a), shadow = directRequest(r, nullptr);
   r.dpu.underrunNext = true;
   CHECK(r.f.requestDirect(qa) == kPianoDpuFlipIndeterminate && a.lease.references == 1);
-  // The splash latched, then the drain's edge, then while the window's invalidation is waited for: a new fault, and no more latches.
+  // The splash latched, then while the window's invalidation is waited for: a new fault, and no more latches.
   r.hw.frameUs = 3000;
   r.smmu.syncBusy = 4500;
   unsigned splashFrames = 0;
   r.hw.afterFrame = [&] {
-    if (!scansSplash(r) || ++splashFrames != 3) return;
+    if (!scansSplash(r) || ++splashFrames != 2) return;
     r.smmu.fault(uint32_t(kSplash), 3, 2);
     r.dpu.latchNever = true;
   };
-  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && scansSplash(r) && splashFrames > 3);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && scansSplash(r) && splashFrames > 2);
   CHECK(!r.f.directBusy() && !a.lease.references && !a.refs && r.f.quarantined());
 }
 
@@ -5484,7 +5810,7 @@ static void testUbwcAdmission()
   Rig off, on;
   testLinearDirect(off);
   CHECK(on.ready());
-  CHECK(bgraSessionHash() == 0xceb728b35b77be43ull);   // linear DMA4 setup, coverage, wait through OUT_XY
+  CHECK(bgraSessionHash() == 0xdb82d5311a2e884bull);   // linear DMA4 setup, coverage, wait through OUT_XY
 
   FakeSurface surface(0x8d0000000ull, kUbwcBytes);
   const auto valid = ubwcRequest(&surface);
@@ -6380,7 +6706,7 @@ static void testFaultCostsItsFrame()
             ++edges;
             CHECK(b.refs == 1 && a.refs == (prior ? 1 : 0));
           };
-          CHECK(flip(b, compressed, &latched) == kPianoDpuFlipFault && !latched && edges >= 3);   // the latch, then both links past it
+          CHECK(flip(b, compressed, &latched) == kPianoDpuFlipFault && !latched && edges >= 2);   // the latch, then the edge both links leave it at
           r.hw.beforeFrame = {};
           r.smmu.badWindow = 0;
           CHECK(r.f.state == State::ready && r.f.smmuOn && !r.f.quarantined() && !faultPending(r));
@@ -6712,14 +7038,17 @@ int main(int argc, char **argv)
   testFlipRing();
   testPresentTiming();
   testLatchTimer();
+  testDirectEdge();
   testRgbScaler();
   testScaledChoices();
   testDirectScanout();
   testRecoveryDirectVictim();
   testDirectLeaseHandoff();
+  testDirectKept();
   testDirectTimeoutAndReset();
   testDirectFirstEviction();
   testDirectMappingCache();
+  testDirectCleanOnce();
   testDirectCacheHeldRejection();
   testModeQuarantineHoldsScanout();
   testFaultCostsItsFrame();

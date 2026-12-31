@@ -168,6 +168,7 @@ struct IOMobileFramebufferLegacy : OSObject {
 };
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
     uint32_t fRefreshHz = pianodpu::modes::kInheritedModeHz, fDpuModeHz = fRefreshHz;
+    unsigned fChosenMode = 0;
     bool fPhysical = false, fFlipMode = true, fRefreshContract = true, fDynamicRefresh = false;
     bool fBuiltin = true, fNativeModes = false;
     bool fTimedPresent = true, fTimedEstimate = true;  // fixed 120 Hz, timed-present mode 2
@@ -244,6 +245,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     bool pollDpHead() { return dpDisconnected; }
     IOService *getProvider() { return &dpu; }
     void setProperty(const char *, bool) {}
+    void setProperty(const char *, uint64_t, unsigned) {}
     void messageClients(unsigned, void *) {}
     void darkIdleDark() {}
     void invalidateCursorHoldImage() { assert(fCursorDisplayOff || modePaused); }
@@ -296,6 +298,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     void observeTickets() {}
     bool pausePresentation(bool) { return modePaused = true; }
     void resumePresentation() { modePaused = false; }
+    void holdPanel() { assert(false); }
     void disconnectMode(gopmodes::Presentation) { assert(false); }
     IOReturn setPianoDpuMode(unsigned hz, unsigned &verified, pianodpu::modes::ModeCall *call)
     {
@@ -564,12 +567,16 @@ static void testCursorModeChangesAcrossQueueIdle(IOInterruptEventSource &irq)
         display.fTimedPresent = display.fTimedEstimate = false;
         assert(display.vblankArm(true));
 
-        for (unsigned index : {1u, 2u, 0u}) {
-            if (index == 2 && !native)
+        for (unsigned index : {1u, 2u, 3u, 0u}) {
+            if (index >= 2 && !native)
                 continue;
             scanoutEnds = 0;
             assert(display.applyDynamicMode(index) == kIOReturnSuccess);
             assert(scanoutEnds == 1);
+            // Presented times follow the panel at every native rate, and stay off where 60 Hz is only software pacing.
+            display.fTimedPresent = true;
+            assert(display.timedVblankEligible() == native);
+            display.fTimedPresent = false;
             const uint64_t period = goprefresh::periodNs(gopmodes::kTimings[index].hz);
             assert(display.fVblankArmed && !display.fTimedVblankStamp && !display.fTimedPhase.anchor);
             assert(display.fTimedPeriod == period && display.fDpuModeHz == 120);

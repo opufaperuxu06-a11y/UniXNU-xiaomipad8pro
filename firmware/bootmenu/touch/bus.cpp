@@ -20,6 +20,14 @@ static inline void touch_delay_us(unsigned us)
 
 static void barrier() { touch_spi_barrier(&spi); }
 
+static uint64_t now_us()
+{
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    const auto ticks = touch_cntvct();
+    return ticks / hz * 1000000 + ticks % hz * 1000000 / hz;
+}
+
 // Nt36532.h supplies complete chip-select windows. Reads send an offset
 // and zero dummy byte. The rest are pure receive, with MOSI held low.
 static int transfer(void *, const uint8_t *tx, uint8_t *rx, uint32_t length)
@@ -44,7 +52,7 @@ static int transfer(void *, const uint8_t *tx, uint8_t *rx, uint32_t length)
 PanelBus &pianoPanel()
 {
     using namespace pianotouch;
-    static PanelBus bus = {{}, barrier, touch_delay_us, transfer,
+    static PanelBus bus = {{}, barrier, touch_delay_us, now_us, transfer,
                            {csot, sizeof csot}, {boe, sizeof boe},
                            kUnitCalibrationPresent ? &kUnitCalibration : nullptr, kUnitInvertYOverride};
     uint64_t hz;

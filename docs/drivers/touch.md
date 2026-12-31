@@ -123,7 +123,7 @@ contact work runs **in the kext** (`TouchMatrix.h`, Project-SunUEFI's decoder fo
 | Orientation | X along the 60 columns (3200 px), Y along the 40 rows (row-major matrix); BOE: panel Y = processor Y (no flip), CSOT: reversed; X never flipped. **This BOE unit: Y reversed** (the owner at level 2, 2026-11-11; piano's Ubuntu needed a per-device invert_y on it too) | piano-thp `frame.cpp`, `orientation.hpp`; attend1 | verified on the tablet: `PIANO_TOUCH_INVERT_Y=1` (§5) |
 | Calibration | per unit, private: electrode centres `row_map[40]`, `column_map[60]` (52-54 px steps, not uniform), maxima 21360 / 32000 (pixels x 10), edge band 600 (60 px), gain 4350 / base 2700; `project_vendor_id` 26 = BOE | the unit's Ubuntu file (§7) | verified (file); its arrays are never written down here |
 | Frames at rest | nobody touching: ~0.5 gpio162 edges a second, frame type 3, every read with or without an edge had a good checksum (1074 of 1074 in 210 s), peak delta 9-12 at rest | the first level-1 run, 2026-11-11 | verified; the few edges were the loop's own doing (next row) |
-| Frame handshake | active (a finger, a start): gpio162 rises when a frame is ready and the frame waits until the host reads it; the next one is scanned only then: edges = reads, at most ~79 a second under a finger (a 5.1 ms read, ~7.5 ms scan). Idling (op mode 2, nobody touching; about 12 frames after a start): one frame announced every ~1.5 s (39 edges a minute), the event buffer rewritten by the controller in between (the counter advances, reads catch half-written frames). The watchdog state (transport 0xfd/0xfe, the line rising all the time, ~150 a second, no frames until a download) began after reads the controller had not announced, in every run (§13) | attend1, attend2 (2026-11-11), desk1, desk-diag (2026-11-12) | counts verified; the cause **inferred**; §15.2's run tests it |
+| Frame handshake | active (a finger, a start): gpio162 rises when a frame is ready and the frame waits until the host reads it; the next one is scanned only then: edges = reads, at most ~79 a second under a finger (a 5.1 ms read, ~7.5 ms scan). Idling (op mode 2, nobody touching; about 12 frames after a start): one frame announced every ~1.5 s (39 edges a minute), the event buffer rewritten by the controller in between (the counter advances, reads catch half-written frames). The watchdog state (transport 0xfd/0xfe, the line rising all the time, ~150 a second, no frames until a download) began after reads the controller had not announced, in every run (§13) | attend1, attend2 (2026-11-11), desk1, desk-diag (2026-11-12) | counts verified; the cause **inferred**; §15.2's run tests it. Later logs (both tablets, to 2026-12-31): 119-120 reads a second under a finger, and the frame does not wait: of the logged frames, the 639 with a good checksum were read in 4.5-6.0 ms and the 99 that took longer were all bad |
 
 ### 3. Specification sources
 
@@ -131,7 +131,16 @@ Behaviour only, nothing copied from GPL code: piano's Ubuntu (`nt36532e-thp` ker
 as described in the original bring-up plan and, since 2026-11-12, as its transport's source and README
 and piano's stock driver (MiCode `p81/nt36532`) behave (§13, `package/PianoTouch/UPSTREAM`); Project-SunUEFI's piano touch producer,
 which ran this controller natively in UEFI over GPIO SPI (firmware loaded, idle baseline; touching broke the checksums: GPIO SPI is
-too slow).
+too slow). Our start menu had the same fault on tablet 1 (2026-12-31: 23 reads, 21 bad checksums, 0 decoded).
+
+The start menu drives the pins by hand and touches the TLMM only. A start code that read the reports with SE2 as this driver does (SE
+DMA, a stream of its own in the apps SMMU, clocks from the firmware's driver; main `2939c1471b`) **stopped tablet 1 in the menu** on
+2026-12-31, with an exception text on the screen. Which access did it is not proved. SE2's FIFO is no way round: the engine's firmware
+switches it off (`IF_DISABLE 00000001` at all 824 logged starts of both tablets), and the IR engine, set up the same, froze the tablet
+with its DMA (`docs/results-2026-12-01.md`). So the menu uses a report that was renewed while it was read: each value in it is a measured
+one, and only the sum over all of them is wrong (`mend` in `firmware/bootmenu/touch/controller.cpp`). Its reference is the second frame,
+and a node that falls far below it is corrected at once: a finger was in it. `make -C firmware/bootmenu test` replays this against the
+controller's own clock; on a tablet it is still to be seen.
 
 ### 4. Components reused (provenance in `package/PianoTouch/UPSTREAM`)
 
@@ -185,6 +194,27 @@ refused with `ENODEV`. The tap's limits are for a hand, not for four fingers in 
 
 Repeated 4-finger chords played that fast in a music app look the same and switch too.
 
+**Its taps click** (W-444, 2026-12-31, host-tested, not run on a tablet). Glass cannot be pressed, and macOS's "Tap to click" cannot be
+had for this device alone: MultitouchHID reads a device's `TrackpadUserPreferences`, then its `MultitouchPreferences`, and the user's
+settings replace the defaults of our personality in them (measured: `Clicking = 0` over a default of 1). So the driver clicks itself
+(`VirtualTrackpad`), and the cover's trackpad keeps the user's setting:
+
+| Touch | macOS gets |
+|---|---|
+| one finger, at most 260 ms and 64 px (4.7 mm) | a primary click |
+| two fingers, at most 540 ms and 64 px each | a secondary click, whatever System Settings says |
+| a tap, then within 300 ms and 128 px one finger that stays or moves | the primary button held until the glass is clear: a drag |
+| anything else | the fingers, from where they are when the touch stops being a possible tap |
+
+- Until then nothing is sent, so the pointer is still where it was when the click comes, and "Tap to click", when it is on, has no tap to
+  click a second time. The price: a stroke moves the pointer after its first 4.7 mm, a finger that rests after 260 ms, a scroll likewise
+  (540 ms at rest). Two quick two-finger taps are two secondary clicks, not smart zoom.
+- The report (from the 27.3 kernel's `AppleMultitouchTrackpadHIDEventDriver::handleInterruptReport` and the 27.2.1 MultitouchHID): the
+  buttons in header byte 1 are read only while bit 1 of byte 7 is clear; they reach `dispatchPointingEvent` as the device's own buttons
+  (2 is the secondary one as it is), and the next report with the bit set releases them. `mtFrame` always sets it, so the cover's button
+  bit still reaches nothing.
+- While a drag holds the button, MultitouchHID may log `No change in device button state` for each frame (from the binary).
+
 ### 6. Boot args
 
 | Argument | Default | Meaning |
@@ -206,7 +236,6 @@ Repeated 4-finger chords played that fast in a music app look the same and switc
 | `piano-wake-log=S` | 60 | the `idle: N wakeups in S s` line every S seconds (0 none; shared) |
 | `piano-touch-trace=1` | 0 | more frame headers; contact positions also at level 2 |
 | `piano-touch-rotate=0` | 1 | do not follow the display's rotation (§5). By default `PianoTouchRotation` and `piano-touch-rotation` are taken and contacts mapped from their touch-down; the virtual trackpad (§5) needs it |
-| `piano-touch-inject=1` | 0 | TEST ONLY: `machdep.piano_touch_inject` (root writes a keyframe script, §17.4); never in a daily profile |
 | `piano-touch-inject-ms=MS` | 8 | the injected frames' period (4..50) |
 | `piano-touch-noedge=MS` | 0 | A/B only: also read without an announced frame, as before 2026-11-12 (busy MS after the last read, 25..200; at rest the idle period + 50 ms; the display off every 200 ms; never in the 2 s after a start until its first edge). 0: never (§13) |
 | `piano-touch-palm=N` | 48 | a blob of N nodes or more (at half the threshold) is a palm (8..2400; 0: no palm rejection by size or peaks) |
@@ -744,10 +773,11 @@ Root's words are `axes=panel|desktop` and `uuid=U` (§18.3).
 - `palms` counts palm events.
 - Two fingers used normally leave `cancels` at 0 and `maxfingers` at 2 or more.
 
-#### 17.4 Test-only injection (`piano-touch-inject=1`, `TouchInject.h`)
-Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[,area];x,y ...` in panel pixels. The area is in sensor
+#### 17.4 Injection for tests (`TouchInject.h`)
+The sysctl is always there at `piano-touch=2` (until 2026-12-31 only with `piano-touch-inject=1`); only root can write it. Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[,area];x,y ...` in panel pixels. The area is in sensor
 nodes; 48 or more is a palm. A segment with as many contacts as the one before moves them in a straight line over MS, and `MS:` alone
-means no contact. The frame thread plays it as decoded panel frames (one every `piano-touch-inject-ms`) through the tracker and the
+means no contact. The word `report` instead of a script plays nothing: PianoThermal and PianoDpu get the notice that goes with every HID
+report (the input boost, the end of the still picture's 30 Hz), for tests that post their own events. The frame thread plays it as decoded panel frames (one every `piano-touch-inject-ms`) through the tracker and the
 native screen. It is refused while touch is muted, a finger is on the panel or a touch is going on. Reading the sysctl gives the
 touch screen's status; `last="played N: ... touches down D, up U, cancels C, palms P, native reports R, move_abs=T"` describes the last script.
 T is `mach_absolute_time()` when a contact or the pen first left the place it went down (0: none did); `piano-bench touchlat` measures from it.

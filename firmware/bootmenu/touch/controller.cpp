@@ -196,39 +196,97 @@ panel_result setup(unsigned *wait)
     return PANEL_FAILED;
 }
 
+// What the first unusable report looked like, for macOS to read.
+void keepBad()
+{
+    auto &sum = piano_panel_summary;
+    if (sum.bad_bytes) return;
+    sum.bad_bytes = frameBytes(s.chip) - 1;
+    for (unsigned i = 0; i < sizeof sum.bad_report; ++i) {
+        sum.bad_report[i] = frame[1 + i];
+        sum.bad_packet[i] = frame[kTransportBytes + i];
+    }
+}
+
+// A read by hand takes about 40 ms. Under a finger the controller writes the
+// next report every 8.3 ms, so the bytes come from up to six reports and their
+// sum is wrong. Each value still is one the panel measured, and a finger is in
+// all of them at nearly the same place. Such a report is used if what all six
+// have in common is right: the marker, the length with its complement, and the
+// panel's matrix. It then gets the sum of the bytes that were read. A value
+// cut in half is off by 256 at one node, less than a first contact needs
+// (TrackConfig::fastPeak).
+bool mend(uint8_t *p, uint32_t length)
+{
+    const uint32_t words = le32(p + 8);
+    if (le32(p + 16) != ~words || words > (length - kChecksumPrefixBytes) / 4 || p[48] != 60 || p[49] != 40)
+        return false;
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < words * 2; ++i) sum += le16(p + kChecksumPrefixBytes + i * 2);
+    sum = uint16_t(~sum + 1);
+    p[4] = uint8_t(sum);
+    p[5] = uint8_t(sum >> 8);
+    p[12] = uint8_t(~sum);
+    p[13] = uint8_t(~sum >> 8);
+    return true;
+}
+
+FrameResult packet(uint64_t now, bool &decoded)
+{
+    auto &c = s.chip;
+    const auto kind = frameKind(frame, frameBytes(c));
+    if (kind == FrameKind::handshake) return FrameResult::handshake;
+    if (kind == FrameKind::watchdog) return FrameResult::watchdog;
+    auto *p = frame + kTransportBytes;
+    if (p[0] != 0xa5) return FrameResult::invalid;
+    auto seq = s.sequence;
+    uint32_t gaps = 0;
+    if (packetChecksum(p, c.payload) <= 0) {
+        // Its counter can be cut in half too: no order from it.
+        ++piano_panel_summary.bad_checksum;
+        keepBad();
+        if (!mend(p, c.payload)) return FrameResult::invalid;
+        ++piano_panel_summary.torn;
+    } else if (!seq.accept(le16(p + 2), gaps)) {
+        return seq.duplicate(le16(p + 2)) ? FrameResult::duplicate : FrameResult::invalid;
+    }
+    const Feed feed = matrixFeed(matrix, p, c.payload);
+    if (feed == Feed::skipped || feed == Feed::badChecksum) return FrameResult::invalid;
+    s.sequence = seq;
+    if (feed == Feed::learning) {
+        // About twelve scans precede idle (docs/drivers/touch.md §13), and
+        // not each is caught. A reference that is still open when the finger
+        // comes has the finger in it and never shows it. So the first good
+        // scan gives the type and the next one the reference, as piano-thp
+        // takes its first idle frame. It then follows the panel by 1/8.
+        matrixSettle(matrix, 1);
+    } else if (feed == Feed::decoded) {
+        ++piano_panel_summary.decoded;
+        // A finger only adds. A node this far below its reference had one in
+        // it, which has now lifted (a value cut in half is off by 256).
+        for (uint32_t n = 0; n < matrix.nodes; ++n)
+            if (matrix.delta[n] <= -tracker.cfg.fastPeak) matrix.reference[n] += matrix.delta[n];
+        trackerUpdate(tracker, matrix.points, matrix.pointCount, now);
+        s.stall.decoded(now, matrix.pointCount);
+        decoded = true;
+    }
+    return FrameResult::usable;
+}
+
 FrameResult decode(uint64_t now, bool &decoded)
 {
     auto &c = s.chip;
     // One page and one contiguous read per edge. Splitting a 5449-byte
     // BOE report across repeated page selects risks a mid-scan rewrite.
     ++piano_panel_summary.reads;
-    if (readFrame(c, frame, sizeof frame)) return FrameResult::invalid;
-    const auto kind = frameKind(frame, frameBytes(c));
-    if (kind == FrameKind::handshake) return FrameResult::handshake;
-    if (kind == FrameKind::watchdog) return FrameResult::watchdog;
-    const auto *p = frame + kTransportBytes;
-    if (p[0] != 0xa5) return FrameResult::invalid;
-    auto seq = s.sequence;
-    uint32_t gaps = 0;
-    if (!seq.accept(le16(p + 2), gaps))
-        return seq.duplicate(le16(p + 2)) && packetChecksum(p, c.payload) > 0 ?
-               FrameResult::duplicate : FrameResult::invalid;
-    const Feed feed = matrixFeed(matrix, p, c.payload);
-    if (feed == Feed::badChecksum) ++piano_panel_summary.bad_checksum;
-    if (feed == Feed::skipped || feed == Feed::badChecksum) return FrameResult::invalid;
-    s.sequence = seq;
-    if (feed == Feed::learning) {
-        // About twelve scans precede idle (docs/drivers/touch.md §13).
-        // Use PianoTouch's short reference for both the type and the
-        // median while that burst lasts. Waiting for 48 misses the menu.
-        matrixSettle(matrix);
-    } else if (feed == Feed::decoded) {
-        ++piano_panel_summary.decoded;
-        trackerUpdate(tracker, matrix.points, matrix.pointCount, now);
-        s.stall.decoded(now, matrix.pointCount);
-        decoded = true;
-    }
-    return FrameResult::usable;
+    const uint64_t start = s.bus->nowUs();
+    const int failed = readFrame(c, frame, sizeof frame);
+    const uint32_t us = uint32_t(s.bus->nowUs() - start);
+    if (us > piano_panel_summary.read_us) piano_panel_summary.read_us = us;
+    if (failed) return FrameResult::invalid;
+    const auto result = packet(now, decoded);
+    if (result == FrameResult::invalid) keepBad();
+    return result;
 }
 
 panel_result scan(uint64_t now, panel_sample &sample, unsigned *wait)
@@ -276,6 +334,7 @@ panel_result scan(uint64_t now, panel_sample &sample, unsigned *wait)
         sample.contact = PANEL_CONFLICT;
         trackerCancel(tracker);
     }
+    if (sample.contact == PANEL_DOWN && s.last.contact == PANEL_UP) ++piano_panel_summary.contacts;
     if (sample.contact != s.last.contact || sample.x != s.last.x || sample.y != s.last.y) {
         s.last = sample;
         return PANEL_CHANGED;
@@ -335,8 +394,8 @@ int panel_open(int portrait, int resume, uint32_t *max_x, uint32_t *max_y)
 panel_result panel_step(uint64_t now, panel_sample *sample, unsigned *wait)
 {
     static const char *const stages[] = {
-        "engine", "trim reset", "trim", "reset", "banks", "SRAM", "auto copy", "boot",
-        "reset state", "calibration", "command", "command ack", "scanning"
+        "engine", "trim-reset", "trim", "reset", "banks", "sram", "auto-copy", "boot",
+        "reset-state", "calibration", "command", "command-ack", "scanning"
     };
     static_assert(sizeof stages / sizeof *stages == Scan + 1);
     piano_panel_summary.phase = stages[s.phase];

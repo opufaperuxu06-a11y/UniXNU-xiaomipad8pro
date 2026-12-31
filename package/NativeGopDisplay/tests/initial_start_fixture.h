@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "../GopColorBlock.h"
 #include "../GopSwapAccounting.h"
 #include "../GopModes.h"
 #include "../GopPanelPower.h"
@@ -315,6 +316,7 @@ struct IOMobileFramebufferLegacy : OSObject {
   unsigned clientCloses = 0;
   IOReturn last_client_close() { ++clientCloses; return 0x4c1a2e80; }   // its body is `ret`: the low word of "this"
 };
+struct task;
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
   static inline NativeGopDisplay *sDisplays[2];
   bool fExternal = false, fPhysical = false, fPairRequested = false, fBuiltin = true, fDynamicRefresh = false,
@@ -328,7 +330,21 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   goptimed::VblankPhase fTimedPhase;
   bool fPowerPublished = false, fPowerPublishedOn = false, fVblankArmed = false, fVblIdle = false;
   uint64_t fVBLDue = 0;
-  unsigned fPendingDynamicMode = gopmodes::kMaxTimings;
+  unsigned fChosenMode = 0;
+  uint32_t fDpuPcc = 0;
+  struct Blocks { bool set[2]; unsigned char raw[2][gopblock::kCurvePayloadLen]; } *fBlocks = nullptr;
+  uint32_t chosenTimingID() const;
+  IOReturn get_block(task *, unsigned, unsigned, const unsigned long long *, unsigned, unsigned char *, unsigned long) const;
+  bool deferred() const { return gopmodes::kTimings[fChosenMode].hz != fRefreshHz; }
+  // What WindowServer reads at each display-on (IOMobileFramebufferGetDigitalOutMode); 0: an error.
+  unsigned current() const
+  {
+    unsigned words[11];
+    std::memset(words, 0xff, sizeof words);
+    if (get_block(nullptr, 0x41, 0, nullptr, 0, reinterpret_cast<unsigned char *>(words), sizeof words) != kIOReturnSuccess) return 0;
+    for (unsigned i = 0; i < 11; ++i) assert(i == 2 || words[i] == (i == 1 ? 100u : 0u));
+    return words[2];
+  }
   gopcompose::PanelPower fPanelPower;
   void *fCopyLock = nullptr;
   bool fRelbufInfo = false;
@@ -413,7 +429,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     ++pauses;
     return canRetire;
   }
-  bool pausePresentation(bool)
+  bool pausePresentation(bool, bool = false)
   {
     assert((fModeGate && fModeGate->inGate) || getWorkLoop()->inGate);
     ++pauses;
@@ -513,6 +529,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   template <class T> bool setProperty(const char *, T) { return true; }
   bool setProperty(const char *key, uint64_t value, unsigned)
   {
+    if (!strcmp(key, "PianoRefreshRefused"))
+      refusedHz = unsigned(value);
     if (!strcmp(key, "DisplayWidth"))
       width = value;
     if (!strcmp(key, "DisplayHeight"))
@@ -533,6 +551,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     if (call) {
       if (!call->runtime) ++hardwarePreflights;
       call->nativeReady = nativeReady;
+      call->held = held;
     }
     if (notReady) {
       --notReady;
@@ -572,6 +591,11 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     completed = notify_swap_done_gated(at<uint32_t>(swap, kSwapID), nullptr, nullptr, 0);
     return completed;
   }
+  void holdPanel()
+  {
+    assert(online && pauses == resumes + 1);   // before the worker goes on
+    ++holds;
+  }
   bool presentationOnline() const { return online; }
   struct SwapInfo {
     uint32_t swapID;
@@ -582,10 +606,11 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   gopframeinfo::Stats fFrameInfoStats;
   IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;
   IOReturn completed = kIOReturnNotReady;
-  bool online = true;
+  bool online = true, held = false;
+  unsigned holds = 0;
   int status = kIOReturnUnsupported;
   unsigned reportedHz = 0, notReady = 0, calls = 0, cleanups = 0, width = 0, height = 0, timing = 0, timingCount = 0;
-  unsigned hardwarePreflights = 0;
+  unsigned hardwarePreflights = 0, refusedHz = 0;
   unsigned registeredFrameInfoMode = 0;
   bool registered = false, connected = false;
   bool relbufProperty = false, acceptRelbufProperty = true;
@@ -1008,17 +1033,18 @@ void testDpModePublication()
   assert(lastColorSpace == 1 && lastSRGB && lastMinScale == 1 && lastMaxScale == 1 && d.fMaxLayers == 2);
   assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && !d.dpModeCalls);
   assert(d.set_digital_out_mode(100, uhd) == kIOReturnSuccess);
+  assert(d.current() == uhd);   // its own mode, not the panel's
   assert(d.fDpMode.timingId == uhd && d.timing == uhd && d.width == 3840 && d.height == 2160 && d.fRefreshHz == 30);
   assert(d.dpGeneration() == 8 && d.dpFramesCleared == 1 && d.fVideo.v_rowBytes == 3840 * 4);
   d.dpModeStatus = kIOReturnAborted;
   assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && d.dpGeneration() == 8);
   d.dpRollback = true;
   assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && d.dpGeneration() == 9);
-  assert(d.fDpMode.timingId == uhd && d.fRefreshHz == 30);
+  assert(d.fDpMode.timingId == uhd && d.fRefreshHz == 30 && d.current() == uhd);
   d.dpModeStatus = kIOReturnSuccess;
   d.dpRollback = false;
   assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && d.dpGeneration() == 10);
-  assert(d.timing == hd && d.fRefreshHz == 60);
+  assert(d.timing == hd && d.fRefreshHz == 60 && d.current() == hd);
   assert(d.set_digital_out_mode(100, hd + 1) == kIOReturnBadArgument);
   assert(d.set_digital_out_mode(101, hd) == kIOReturnBadArgument);
   // Training down compacts the list, while saved IDs retain their meanings.
@@ -1040,19 +1066,17 @@ void testInternalDisplayOpen()
     d.reportedHz = 120;
     assert(d.start(&nub) && d.registered && d.connected && d.fNativeModes);
 
-    // AppleInternalDisplay::open runs before API power-on. The family answers
-    // get-parameter 0x41 as Unsupported, then selector 0x17 receives the saved
-    // color/timing pair. Every valid saved timing must succeed without the 5 s
+    // AppleInternalDisplay::open runs before API power-on. It reads block 0x41,
+    // the mode in force, then selector 0x17 receives the saved color/timing pair. Every valid saved timing must succeed without the 5 s
     // power wait that makes WindowServer abort.
     d.fPowerPublished = true;
     assert(d.fPanelPower.request(false));
     const auto iomfb = [&d](unsigned selector, uint64_t color, uint64_t timing) {
-      if (selector == 0x41) return IOReturn(kIOReturnUnsupported);
       assert(selector == 0x17);
       return d.set_digital_out_mode(unsigned(color), unsigned(timing));
     };
-    assert(d.connected && d.timingCount == 7 && d.gplite && d.fDirectEnabled);
-    assert(uint32_t(iomfb(0x41, 0, 0)) == 0xe00002c7u);
+    assert(d.connected && d.timingCount == 4 && d.gplite && d.fDirectEnabled);
+    assert(d.current() == 1000);
     assert(d.timing == 1000 && elements.front().id == 1000 && elements.front().hz == 120);
     const IOReturn opened = iomfb(0x17, 100, saved.id);
     if (opened != kIOReturnSuccess)
@@ -1061,23 +1085,25 @@ void testInternalDisplayOpen()
     assert(opened == kIOReturnSuccess);
     assert(d.fModeGate->powerWaits == 0 && d.calls == 1 && !d.pauses && !d.resumes);
     assert(!d.fPowerPublishedOn && !d.fPanelPower.canPresent());
-    const unsigned savedIndex = saved.id - gopmodes::kTimingID;
-    assert(d.fPendingDynamicMode == (saved.hz == 120 ? gopmodes::kMaxTimings : savedIndex));
+    assert(d.current() == saved.id && d.deferred() == (saved.hz != 120));
     assert(d.timing == 1000 && d.fRefreshHz == 120);
 
     // Bad requests do not overwrite a valid deferred selection. A newer
     // selection wins, and selecting the active 120 Hz cancels the deferral.
     assert(iomfb(0x17, 101, saved.id) == kIOReturnBadArgument);
     assert(uint32_t(iomfb(0x17, 100, 1007)) == 0xe00002c7u);
-    assert(d.fPendingDynamicMode == (saved.hz == 120 ? gopmodes::kMaxTimings : savedIndex));
+    assert(d.current() == saved.id);
     if (saved.hz != 120) {
       const unsigned other = saved.id == 1002 ? 1001 : 1002;
       assert(iomfb(0x17, 100, other) == kIOReturnSuccess);
-      assert(d.fPendingDynamicMode == other - gopmodes::kTimingID);
+      assert(d.current() == other);
       assert(iomfb(0x17, 100, 1000) == kIOReturnSuccess);
-      assert(d.fPendingDynamicMode == gopmodes::kMaxTimings);
+      assert(d.current() == 1000 && !d.deferred());
+      // 1004..1006 were 50, 48 and 30 Hz: a display store that still holds one selects 120 Hz.
+      assert(iomfb(0x17, 100, saved.id) == kIOReturnSuccess && iomfb(0x17, 100, 1004) == kIOReturnSuccess);
+      assert(d.current() == 1000 && !d.deferred());
       assert(iomfb(0x17, 100, saved.id) == kIOReturnSuccess);
-      assert(d.fPendingDynamicMode == savedIndex && d.calls == 1 && !d.fModeGate->powerWaits);
+      assert(d.current() == saved.id && d.calls == 1 && !d.fModeGate->powerWaits);
     }
 
     // This is the wake-completion step in jobDoneAction: PianoDpu verifies the
@@ -1091,7 +1117,7 @@ void testInternalDisplayOpen()
       assert(d.fPanelPower.request(false));
       d.fPanelPower.finish(on);
       assert(!d.fPanelPower.wakeComplete && !d.fPanelPower.canPresent());
-      assert(d.fPendingDynamicMode == savedIndex && d.fRefreshHz == 120);
+      assert(d.current() == 1003 && d.fRefreshHz == 120);
       assert(d.fPanelPower.begin(on) && !on);
       d.fPanelPower.finish(on);
       assert(d.fPanelPower.request(true) && d.fPanelPower.begin(on) && on);
@@ -1103,7 +1129,7 @@ void testInternalDisplayOpen()
     }, &d);
     assert(restored == kIOReturnSuccess);
     d.fPowerPublishedOn = true;
-    assert(d.fPendingDynamicMode == gopmodes::kMaxTimings);
+    assert(d.current() == saved.id && !d.deferred());
     assert(d.timing == saved.id && d.fRefreshHz == saved.hz);
     unsigned restoredCalls = saved.hz == 120 ? 1 : 2;
     assert(d.calls == restoredCalls && d.pauses == restoredCalls - 1 && d.resumes == restoredCalls - 1);
@@ -1115,15 +1141,50 @@ void testInternalDisplayOpen()
       const bool change = mode.hz != d.fRefreshHz;
       d.reportedHz = mode.hz;
       assert(iomfb(0x17, 100, mode.id) == kIOReturnSuccess);
-      assert(d.timing == mode.id && d.fRefreshHz == mode.hz);
+      assert(d.timing == mode.id && d.fRefreshHz == mode.hz && !d.refusedHz);
       assert(d.calls == restoredCalls + unsigned(change));
       if (change) {
         assert(d.pauses == d.resumes);
         assert(d.pauses == restoredCalls);
       }
-      assert(d.fPendingDynamicMode == gopmodes::kMaxTimings && !d.fModeGate->powerWaits);
+      assert(d.current() == mode.id && !d.fModeGate->powerWaits);
       if (change)
         ++restoredCalls;
+
+      // Display off and on again (pmset displaysleepnow, 2026-12-31): WindowServer asks for the mode in force before the panel is lit and
+      // keeps the one it is told. The panel comes back at that rate without a change of mode.
+      assert(d.fPanelPower.request(false) && d.fPanelPower.begin(on) && !on);
+      d.fPanelPower.finish(on);
+      d.fPowerPublishedOn = false;
+      assert(d.current() == mode.id);
+      assert(iomfb(0x17, 100, d.current()) == kIOReturnSuccess);
+      assert(d.fPanelPower.request(true) && d.current() == mode.id && d.fPanelPower.begin(on) && on);
+      d.fPanelPower.finish(on);
+      assert(d.getWorkLoop()->runAction([](OSObject *owner, void *, void *, void *, void *) {
+        return static_cast<NativeGopDisplay *>(owner)->restoreDynamicMode();
+      }, &d) == kIOReturnSuccess);
+      d.fPowerPublishedOn = true;
+      assert(d.current() == mode.id && d.timing == mode.id && d.fRefreshHz == mode.hz && d.calls == restoredCalls);
+
+      // A wake whose commands never went out (W-451) leaves the panel asleep and the display attached. WindowServer aborts on any error
+      // here, so it is told the mode in force, and a request succeeds at once and waits for the panel.
+      assert(d.fPanelPower.request(false) && d.fPanelPower.begin(on) && !on);
+      d.fPanelPower.finish(on);
+      d.fPowerPublishedOn = false;
+      assert(d.fPanelPower.request(true) && d.fPanelPower.begin(on) && on);
+      d.fPanelPower.finish(false, true);
+      assert(!d.fPanelPower.canPresent() && !d.fPanelPower.wakeComplete && !d.fPanelPower.offline);
+      const unsigned wanted = mode.id == 1000 ? 1002 : 1000;
+      assert(d.current() == mode.id && iomfb(0x17, 100, d.current()) == kIOReturnSuccess);
+      assert(iomfb(0x17, 100, wanted) == kIOReturnSuccess && d.current() == wanted && d.timing == mode.id);
+      assert(iomfb(0x17, 100, mode.id) == kIOReturnSuccess && d.current() == mode.id);
+      assert(d.calls == restoredCalls && !d.fModeGate->powerWaits && d.online);
+      assert(d.fPanelPower.request(false) && d.fPanelPower.begin(on) && !on);
+      d.fPanelPower.finish(on);
+      assert(d.fPanelPower.request(true) && d.fPanelPower.begin(on) && on);
+      d.fPanelPower.finish(on);
+      assert(d.fPanelPower.canPresent() && d.fPanelPower.wakeComplete);
+      d.fPowerPublishedOn = true;
     }
     assert(d.calls == restoredCalls && d.pauses == restoredCalls - 1 && d.resumes == restoredCalls - 1);
     d.fModeClosing = true;
@@ -1133,10 +1194,11 @@ void testInternalDisplayOpen()
     assert(iomfb(0x17, 100, 1000) == kIOReturnOffline);
     d.inactive = false;
     d.online = false;
-    assert(iomfb(0x17, 100, 1000) == kIOReturnOffline && d.calls == restoredCalls);
+    assert(iomfb(0x17, 100, 1000) == kIOReturnOffline && d.calls == restoredCalls && !d.current());
   }
 
-  // Powered hardware failures are never converted into deferred success.
+  // A refused rate leaves the old one on the panel. QuartzCore aborts WindowServer on any error for the built-in display, so the answer
+  // is success, nothing is staged for later, and the refused rate is published until a request is taken.
   NativeGopDisplay d;
   d.fPairRequested = d.fDirectEnabled = d.nativeReady = true;
   d.fDynamicRefresh = d.fNativeModes = true;
@@ -1147,13 +1209,34 @@ void testInternalDisplayOpen()
   d.fModeGate = Event::commandGate(&d);
   for (int status : {kIOReturnBusy, kIOReturnNotReady}) {
     d.status = status;
-    assert(d.set_digital_out_mode(100, 1002) == kIOReturnNotReady);
-    assert(d.fRefreshHz == 120 && d.fPendingDynamicMode == gopmodes::kMaxTimings && d.online);
+    assert(d.set_digital_out_mode(100, 1002) == kIOReturnSuccess && d.refusedHz == 144);
+    assert(d.fRefreshHz == 120 && d.current() == 1000 && d.online);
   }
   d.status = kIOReturnAborted;
   d.reportedHz = 120;
-  assert(d.set_digital_out_mode(100, 1002) == kIOReturnAborted);
-  assert(d.fRefreshHz == 120 && d.fPendingDynamicMode == gopmodes::kMaxTimings && d.online);
+  assert(d.set_digital_out_mode(100, 1002) == kIOReturnSuccess && d.refusedHz == 144);
+  assert(d.fRefreshHz == 120 && d.current() == 1000 && d.online);
+  // A deferred choice refused at wake is published the same way, and the display still comes on.
+  d.fChosenMode = 3;
+  assert(d.getWorkLoop()->runAction([](OSObject *owner, void *, void *, void *, void *) {
+    return static_cast<NativeGopDisplay *>(owner)->restoreDynamicMode();
+  }, &d) == kIOReturnSuccess);
+  assert(d.refusedHz == 90 && d.fRefreshHz == 120 && d.current() == 1000 && d.online);
+  // A change and its way back that both failed their check: the old rate stays selected and the panel's wake is asked for, once.
+  d.status = kIOReturnNotReady;
+  d.held = d.fVblankArmed = true;
+  assert(d.set_digital_out_mode(100, 1002) == kIOReturnSuccess && d.refusedHz == 144);
+  assert(d.fRefreshHz == 120 && d.current() == 1000 && d.online && d.holds == 1 && !d.fVblankArmed);
+  d.held = false;
+  assert(d.set_digital_out_mode(100, 1002) == kIOReturnSuccess && d.holds == 1);
+  d.status = kIOReturnAborted;
+  // The words the framework reads need the whole block.
+  unsigned char block[gopmodes::kOutModeSize];
+  assert(d.get_block(nullptr, 0x41, 0, nullptr, 0, block, sizeof block - 1) == kIOReturnBadArgument);
+  assert(d.get_block(nullptr, 0x41, 0, nullptr, 0, nullptr, sizeof block) == kIOReturnBadArgument);
+  // An unverified scanout is no rollback: it stays an error.
+  d.reportedHz = 0;
+  assert(d.set_digital_out_mode(100, 1002) == kIOReturnOffline);
 }
 
 int main()
@@ -1258,16 +1341,13 @@ int main()
     d.reportedHz = 120;
     lastVendor = lastProduct = 0;
     assert(d.start(&nub) && d.registered && d.connected);
-    assert(d.fNativeModes && d.timingCount == 7 && elements.size() == 7 && d.fRefreshHz == 120);
+    assert(d.fNativeModes && d.timingCount == 4 && elements.size() == 4 && d.fRefreshHz == 120);
     assert(d.panelPublications == 1 && lastVendor == 0x61a9 && lastProduct == 0x8750);
     assert(lastNativeWidth == 3200 && lastNativeHeight == 2136 && lastAspect == ((uint64_t(3200) << 16) / 2136));
     assert(elements[0].hz == 120 && elements[0].id == 1000 && elements[0].hfp == 234);
     assert(elements[1].hz == 60 && elements[1].id == 1001 && elements[1].hfp == 234);
     assert(elements[2].hz == 144 && elements[2].id == 1002 && elements[2].hfp == 42);
     assert(elements[3].hz == 90 && elements[3].id == 1003 && elements[3].hfp == 618);
-    assert(elements[4].hz == 50 && elements[4].id == 1004 && elements[4].hfp == 234);
-    assert(elements[5].hz == 48 && elements[5].id == 1005 && elements[5].hfp == 234);
-    assert(elements[6].hz == 30 && elements[6].id == 1006 && elements[6].hfp == 234);
     for (const auto &element : elements)
       assert(element.width == 3200 && element.height == 2136);
   }
@@ -1289,6 +1369,6 @@ int main()
   testDpModePublication();
   testInternalDisplayOpen();
   std::puts("NativeGopDisplay: 22 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
-  std::puts("NativeGopDisplay: internal open 0x41 then 0x17 [100 1000..1006] before API power-on, deferred wake commits, real mode changes, error propagation and offline guards passed");
+  std::puts("NativeGopDisplay: internal open 0x41 then 0x17 [100 1000..1003] before API power-on, deferred wake commits, real mode changes, refused rates kept off WindowServer and offline guards passed");
 }
 #endif

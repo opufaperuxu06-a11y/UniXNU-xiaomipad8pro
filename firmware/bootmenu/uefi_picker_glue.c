@@ -21,7 +21,7 @@ enum {
     POLL_US = 10000,
     REPAINT_NS = 33000000,
     CONFIRM_QUIET_NS = 600000000, /* UsbKbDxe starts repeating after 500 ms. */
-    TAP_MIN_NS = 50000000,
+    TAP_MIN_NS = 35000000, /* The panel is read by hand in 39 ms: a short tap is down in one read and up in the next. */
     TAP_MAX_NS = 750000000,
     TAP_QUIET_NS = 100000000,
     NS_PER_MS = 1000000
@@ -81,9 +81,10 @@ static EFI_STATUS read_picker_event(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input, struc
     return EFI_SUCCESS;
 }
 
-/* Only borrow an existing screen-aligned provider. No device reset, event
- * ownership or controller state to unwind. Revalidate before using an interface
- * across a stall or a wait-notify callback. Never switch sources mid-gesture. */
+/* A provider of the system, borrowed when the panel of our own does not open. No
+ * device reset, event ownership or controller state to unwind. Revalidate before
+ * using an interface across a stall or a wait-notify callback. Never switch
+ * sources mid-gesture. */
 static EFI_ABSOLUTE_POINTER_PROTOCOL *absolute_pointer(void)
 {
     static EFI_GUID guid = EFI_ABSOLUTE_POINTER_PROTOCOL_GUID;
@@ -123,11 +124,13 @@ static int pixel_index(uint64_t value, uint64_t low, uint64_t high, int size)
 
 static void contact_start(struct contact *c, const struct picker_surface *surface, bool resume)
 {
-    EFI_ABSOLUTE_POINTER_PROTOCOL *p = absolute_pointer();
-    if (!p) {
-        p = piano_pointer_open(surface->height > surface->width, resume);
-        c->owned = p != NULL;
-    }
+    /* Our own panel first. ConSplitterDxe publishes this protocol for its virtual
+     * console at every start, with or without a device behind it: asked first, it
+     * hides the panel and never reports a finger. */
+    EFI_ABSOLUTE_POINTER_PROTOCOL *p = piano_pointer_open(surface->height > surface->width, resume);
+    c->owned = p != NULL;
+    if (!p)
+        p = absolute_pointer();
     if (!p || !p->Mode || !p->GetState || !p->WaitForInput || !gBS->CheckEvent ||
         p->Mode->AbsoluteMaxX <= p->Mode->AbsoluteMinX || p->Mode->AbsoluteMaxY <= p->Mode->AbsoluteMinY)
         return;
@@ -263,17 +266,33 @@ void piano_confirm_end(void)
     confirmation.contact = (struct contact){0};
 }
 
+/* One step of a cover's controller that gets ready while the menu is up; its
+ * keyboard once it is. One that fails, or that fastboot has stopped, is let go:
+ * *cover is NULL then, and the menu goes on with the other inputs. */
+static struct pogo_uefi_kb *cover_keyboard(struct pogo_sm8750_backend **cover)
+{
+    enum pogo_sm8750_state state = pogo_sm8750_step(*cover);
+    if (state == POGO_SM8750_PREPARING)
+        return NULL;
+    struct pogo_uefi_kb *keyboard = pogo_sm8750_keyboard(*cover);
+    if (!keyboard) {
+        (void)pogo_sm8750_stop(*cover); /* a failed stop is sticky: the exit below reports it */
+        *cover = NULL;
+    }
+    return keyboard;
+}
+
 static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
                              enum picker_item preferred, unsigned available_mask, unsigned option_actions,
                              uint32_t countdown_ms, enum picker_action *action,
-                             struct pogo_uefi_kb *pogo)
+                             struct pogo_uefi_kb *pogo, struct pogo_sm8750_backend *cover)
 {
     struct picker_surface surface;
     struct picker_state state;
     EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input = gST->ConIn;
 
     *action = PICKER_NO_ACTION;
-    if ((!pogo && (!input || !input->ReadKeyStroke) && !gBS->SignalEvent) ||
+    if ((!pogo && !cover && (!input || !input->ReadKeyStroke) && !gBS->SignalEvent) ||
         !surface_from_gop(gop, &surface))
         return EFI_UNSUPPORTED;
     picker_init(&state, preferred, available_mask, option_actions, countdown_ms);
@@ -290,17 +309,19 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
     struct contact contact = {0};
     contact_start(&contact, &surface, false);
     EFI_STATUS status;
-    const bool keys = pogo || (input && input->ReadKeyStroke);
     for (;;) {
         enum picker_event event = PICKER_IGNORE;
         bool from_pogo = false;
         EFI_ABSOLUTE_POINTER_STATE sample;
         bool received = contact_poll(&contact, &sample);
-        if (!keys && !contact.source) {
+        EFI_TPL tpl = gBS->RaiseTPL(TPL_CALLBACK);
+        if (!pogo && cover)
+            pogo = cover_keyboard(&cover);
+        if (!pogo && !cover && (!input || !input->ReadKeyStroke) && !contact.source) {
+            gBS->RestoreTPL(tpl);
             status = EFI_UNSUPPORTED;
             break;
         }
-        EFI_TPL tpl = gBS->RaiseTPL(TPL_CALLBACK);
         if (pogo && pogo->state != POGO_UEFI_RUNNING) {
             gBS->RestoreTPL(tpl);
             status = EFI_ABORTED;
@@ -367,7 +388,10 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
 
         /* The picker loop is alive: ping the FD's pre-XNU watchdog here, never
          * from a periodic timer event (that would keep a spinning DXE alive). */
-        status = PianoMenuWait(piano_pointer_delay(POLL_US));
+        UINTN wait = piano_pointer_delay(POLL_US);
+        if (cover && !pogo)
+            wait = pogo_sm8750_delay(cover, (unsigned)wait);
+        status = PianoMenuWait(wait);
         if (status != EFI_SUCCESS)
             break;
     }
@@ -385,7 +409,7 @@ EFI_STATUS uefi_picker_run_with_pogo(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         *action = PICKER_NO_ACTION;
         return EFI_DEVICE_ERROR;
     }
-    EFI_STATUS status = run_picker(gop, preferred, available_mask, option_actions, countdown_ms, action, pogo);
+    EFI_STATUS status = run_picker(gop, preferred, available_mask, option_actions, countdown_ms, action, pogo, NULL);
     if (pogo && !pogo_uefi_kb_quiesce(pogo)) {
         *action = PICKER_NO_ACTION;
         return EFI_DEVICE_ERROR;
@@ -410,7 +434,8 @@ EFI_STATUS uefi_picker_run_with_sm8750(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         return EFI_DEVICE_ERROR;
     }
     struct pogo_uefi_kb *keyboard = pogo ? pogo_sm8750_keyboard(pogo) : NULL;
-    EFI_STATUS status = run_picker(gop, preferred, available_mask, option_actions, countdown_ms, action, keyboard);
+    struct pogo_sm8750_backend *cover = pogo && pogo->state == POGO_SM8750_PREPARING ? pogo : NULL;
+    EFI_STATUS status = run_picker(gop, preferred, available_mask, option_actions, countdown_ms, action, keyboard, cover);
     EFI_TPL tpl = gBS->RaiseTPL(TPL_CALLBACK);
     bool stopped = !pogo || pogo_sm8750_stop(pogo);
     gBS->RestoreTPL(tpl);

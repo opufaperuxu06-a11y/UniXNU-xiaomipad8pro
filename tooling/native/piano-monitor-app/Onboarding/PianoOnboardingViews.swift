@@ -112,8 +112,7 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
 
     repositionWindow(win, animated: false)
     win.alphaValue = 0.0
-    win.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    win.pianoComeToFront()
 
     NSAnimationContext.runAnimationGroup { ctx in
       ctx.duration = 0.32
@@ -161,6 +160,7 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
       defer: false
     )
     win.title = "Xiaomi Pad 8 Pro"
+    win.setAccessibilityIdentifier("guide.window")
     win.titleVisibility = .hidden
     win.titlebarAppearsTransparent = true
     win.isMovableByWindowBackground = true
@@ -403,6 +403,7 @@ struct PianoOnboardingRootView: View {
         .frame(height: 38)
       }
       .buttonStyle(PianoTouchSpringButtonStyle())
+      .accessibilityIdentifier("guide.back")
       .opacity(navigator.canGoBack ? 1 : 0)
       .disabled(!navigator.canGoBack)
 
@@ -424,6 +425,7 @@ struct PianoOnboardingRootView: View {
               .animation(PianoOnboardingTheme.snappySpring, value: step)
           }
           .buttonStyle(.plain)
+          .accessibilityIdentifier("guide.step.\(s.rawValue)")
         }
       }
 
@@ -443,6 +445,7 @@ struct PianoOnboardingRootView: View {
               .frame(height: 38)
           }
           .buttonStyle(PianoTouchSpringButtonStyle())
+          .accessibilityIdentifier("guide.later")
         }
 
         if step != .bootOta {
@@ -460,6 +463,7 @@ struct PianoOnboardingRootView: View {
               .shadow(color: PianoOnboardingTheme.indigo.opacity(0.38), radius: 10, y: 4)
           }
           .buttonStyle(PianoTouchSpringButtonStyle())
+          .accessibilityIdentifier("guide.next")
         } else {
           Color.clear.frame(width: 72, height: 38)
         }
@@ -509,6 +513,7 @@ private struct PianoHelloStepView: View {
           strokeProgress = 1.0
         }
       }
+      .accessibilityIdentifier("guide.hello")
 
       Text("你好")
         .font(.system(size: 28, weight: .light, design: .rounded))
@@ -545,6 +550,7 @@ private struct PianoHelloStepView: View {
           .shadow(color: PianoOnboardingTheme.indigo.opacity(0.48), radius: 16, y: 7)
         }
         .buttonStyle(PianoTouchSpringButtonStyle(pressedScale: 0.92))
+        .accessibilityIdentifier("guide.begin")
       }
       .scaleEffect(buttonVisible ? 1.0 : 0.74)
       .opacity(buttonVisible ? 1.0 : 0.0)
@@ -676,13 +682,14 @@ private struct PianoTouchStepView: View {
           }
         }
       )
+      .accessibilityIdentifier("guide.touchPad")
       .pianoStaggered(2)
 
       HStack(spacing: 6) {
         ForEach(PianoTouchMode.allCases) { m in
           let active = store.touchMode == m
           Button {
-            store.selectTouchMode(m, showHUD: false)
+            store.selectTouchMode(m)
             celebrate(m)
           } label: {
             Label(m.title, systemImage: m.symbolName)
@@ -699,6 +706,7 @@ private struct PianoTouchStepView: View {
               }
           }
           .buttonStyle(PianoTouchSpringButtonStyle())
+          .accessibilityIdentifier("guide.touchMode.\(m.rawValue)")
         }
       }
       .padding(4)
@@ -797,6 +805,7 @@ private struct PianoKeyboardStepView: View {
             }
           }
           .buttonStyle(PianoTouchSpringButtonStyle())
+          .accessibilityIdentifier("guide.osk.\(m.rawValue)")
         }
       }
       .frame(maxWidth: 540)
@@ -813,6 +822,7 @@ private struct PianoKeyboardStepView: View {
             .textFieldStyle(.plain)
             .font(.system(size: 14.5, weight: .medium))
             .focused($fieldFocused)
+            .accessibilityIdentifier("guide.sample")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -879,12 +889,12 @@ private struct PianoDisplayPowerStepView: View {
           .pianoStaggered(1)
       }
 
-      // 3 ProMotion Refresh Rate Cards
+      // One card for each rate the panel has
       HStack(spacing: 12) {
-        ForEach(PianoRefreshPreset.allCases) { p in
+        ForEach(store.refreshPresets) { p in
           let sel = store.refreshPreset == p
           Button {
-            store.selectRefreshPreset(p, showHUD: false)
+            store.selectRefreshPreset(p, showHUD: true)
             onFeedback(p.fullTitle, p.subtitle, p.symbolName)
           } label: {
             VStack(spacing: 8) {
@@ -922,6 +932,7 @@ private struct PianoDisplayPowerStepView: View {
             }
           }
           .buttonStyle(PianoTouchSpringButtonStyle())
+          .accessibilityIdentifier("guide.rate.\(p.rawValue)")
         }
       }
       .frame(maxWidth: 550)
@@ -930,6 +941,7 @@ private struct PianoDisplayPowerStepView: View {
       // 3 Interactive Power & Display Toggle Pills
       HStack(spacing: 10) {
         togglePill(
+          identifier: "guide.chargeLimit",
           active: store.chargeLimitOn,
           enabled: store.chargeLimitAvailable,
           symbol: "shield.checkered",
@@ -946,6 +958,7 @@ private struct PianoDisplayPowerStepView: View {
         }
 
         togglePill(
+          identifier: "guide.deepSleep",
           active: store.autoDeepSleepOn,
           enabled: store.powerSettingsAvailable,
           symbol: "moon.stars.fill",
@@ -962,6 +975,7 @@ private struct PianoDisplayPowerStepView: View {
         }
 
         togglePill(
+          identifier: "guide.autoRotate",
           active: store.autoRotateOn,
           enabled: true,
           symbol: "rotate.right",
@@ -981,7 +995,7 @@ private struct PianoDisplayPowerStepView: View {
     }
   }
 
-  private func togglePill(active: Bool, enabled: Bool, symbol: String, title: String, action: @escaping () -> Void) -> some View {
+  private func togglePill(identifier: String, active: Bool, enabled: Bool, symbol: String, title: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       HStack(spacing: 7) {
         Image(systemName: symbol)
@@ -1002,6 +1016,7 @@ private struct PianoDisplayPowerStepView: View {
     }
     .buttonStyle(PianoTouchSpringButtonStyle())
     .disabled(!enabled)
+    .accessibilityIdentifier(identifier)
   }
 }
 
@@ -1031,7 +1046,7 @@ private struct PianoUnlockStepView: View {
       HStack(spacing: 16) {
         // Numeric PIN Card
         Button {
-          PianoUnlockBridge.openSettings(preferredMode: "pin")
+          store.openTouchUnlockSettings(preferredMode: "pin")
           onFeedback(
             PianoL10n.s(en: "Opening PIN Unlock Setup", zh: "已打开 PIN 锁屏设置"),
             PianoL10n.s(en: "Supports 4- or 6-digit large touch keys", zh: "支持 4 位或 6 位防误触大按键")
@@ -1076,10 +1091,11 @@ private struct PianoUnlockStepView: View {
           )
         }
         .buttonStyle(PianoTouchSpringButtonStyle())
+        .accessibilityIdentifier("guide.pin")
 
         // 3x3 Pattern Card
         Button {
-          PianoUnlockBridge.openSettings(preferredMode: "pattern")
+          store.openTouchUnlockSettings(preferredMode: "pattern")
           onFeedback(
             PianoL10n.s(en: "Opening Pattern Unlock Setup", zh: "已打开九宫格手势设置"),
             PianoL10n.s(en: "Unlock smoothly with one swipe", zh: "连点成线，一滑解锁")
@@ -1125,6 +1141,7 @@ private struct PianoUnlockStepView: View {
           )
         }
         .buttonStyle(PianoTouchSpringButtonStyle())
+        .accessibilityIdentifier("guide.pattern")
       }
       .frame(maxWidth: 480)
       .pianoStaggered(2)
@@ -1251,6 +1268,7 @@ private struct PianoBootOtaStepView: View {
         .shadow(color: PianoOnboardingTheme.indigo.opacity(0.45), radius: 14, y: 6)
       }
       .buttonStyle(PianoTouchSpringButtonStyle(pressedScale: 0.94))
+      .accessibilityIdentifier("guide.start")
       .padding(.top, 4)
       .pianoStaggered(4)
     }

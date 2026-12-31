@@ -146,6 +146,9 @@ struct Sent {
   unsigned ackBeforeMask = 0, ackAfterMask = 0;
   bool triggerAttempted = false;
 
+  // Nothing was triggered and every word is as it was found (or was never written): the panel and the scan-out do not know of it.
+  bool notSent() const { return !ok && !triggerAttempted && !refused; }
+
   unsigned dmaDoneMask() const
   {
     return triggerAttempted ? unsigned(done[0]) | (unsigned(done[1]) << 1) : 0;
@@ -158,9 +161,9 @@ void restoreDcsLink(Io &io, unsigned l, const LinkSaved &k, bool clearFifo, Writ
   wr(dsiReg(l, kDsiIntrCtrl), (k.intr & kIntEnables) | kIntDmaDone);
   wr(dsiReg(l, kDsiTpgCtrl), 0);
   if (clearFifo) {
-    wr(dsiReg(l, kDsiShadow[2]), 1);
+    wr(dsiReg(l, kDsiFifoReset), 1);
     io.delayUs(1);
-    wr(dsiReg(l, kDsiShadow[2]), 0);
+    wr(dsiReg(l, kDsiFifoReset), 0);
   }
   wr(dsiReg(l, kDsiCmdDmaCtrl), k.dma);
   wr(dsiReg(l, kDsiDmaCtrl1), k.dma1);
@@ -277,7 +280,7 @@ Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, boo
     const uint32_t ht = io.rd(intfReg(1, kIntfHsyncCtl)) >> 16;
     const uint32_t vt = ht ? io.rd(intfReg(1, kIntfVsyncPeriod)) / ht : 0;
     s.waitedBlanking = true;
-    if (vt <= kVActiveEnd + 16 || !waitLines(io, kVActiveEnd + 2, vt - 8, vt, kDmaDoneTimeoutUs)) {
+    if (vt <= kVActiveEnd + 16 || !waitLines(io, kVActiveEnd + 2, vt - 8, vt, kDmaDoneTimeoutUs, modes::lineNs(ht))) {
       s.why = "INTF1's line counter never reached the front porch";
       // nothing triggered: restore below as after a finished transfer
       for (unsigned l = 0; l < 2; ++l) s.done[l] = used(l);
@@ -720,6 +723,8 @@ struct Result {
   unsigned step = 0;         // the step reached (failed in, when !ok)
   bool restored = false;     // a failure undone: the panel shows again
   bool safeAwake = false;    // refusal before DCS reached either panel link
+  bool notSent = false;      // wake: a command never went out over a scan-out that ran all the time; the panel is dark, ask again
+  unsigned tries[2] = {};    // wake: how often each command was tried
   bool scanoutRestored = false; // bonded video can run even if the panel did not accept wake
   bool enginesStopped = false;
   Fetch fetch;
@@ -733,6 +738,9 @@ struct Result {
   uint64_t tUs[6] = {};      // when each step started (relative to the call)
   uint32_t stores = 0, refused = 0;
 };
+
+// One wake asks for a front porch this often per command (at most kDmaDoneTimeoutUs each time).
+constexpr unsigned kWakeTries = 3;
 
 struct DsiHost {
   uint32_t ctrl, clocks;
@@ -996,16 +1004,22 @@ __attribute__((noinline)) Result panelOn(Io &io, const LivePath &p, const Option
     }
   }
 
+  // With the engines running, a command that was not sent changed nothing: it is tried again here, and a wake that still could not send
+  // it leaves the panel as it was (notSent). 0x11 again on a panel that took it is no change either.
+  auto sendWake = [&](unsigned k, uint8_t command) {
+    do r.dcs[k] = sendDcs(io, command, o, enginesStopped);
+    while (++r.tries[k] < kWakeTries && !enginesStopped && r.dcs[k].notSent());
+  };
   r.step = 2;
   r.tUs[1] = io.nowUs() - t0;
   trace.boundary(io, TraceStep::sleepOut);
-  r.dcs[0] = sendDcs(io, kDcsSleepOut, o, enginesStopped);
+  sendWake(0, kDcsSleepOut);
   if (r.dcs[0].ok) {
     io.sleepMs(o.sleepOutMs);
     r.step = 3;
     r.tUs[2] = io.nowUs() - t0;
     trace.boundary(io, TraceStep::displayOn);
-    r.dcs[1] = sendDcs(io, kDcsDisplayOn, o, enginesStopped);
+    sendWake(1, kDcsDisplayOn);
     if (r.dcs[1].ok) {
       if (enginesStopped) trace.hostBoundary(io, TraceStep::after29);
       io.sleepMs(o.displayOnMs);
@@ -1066,6 +1080,7 @@ __attribute__((noinline)) Result panelOn(Io &io, const LivePath &p, const Option
     }
   }
   if (!last.ok) {
+    r.notSent = !enginesStopped && last.notSent();
     done(last.why);
     return r;
   }

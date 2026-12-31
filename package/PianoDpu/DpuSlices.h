@@ -66,6 +66,7 @@ constexpr uint32_t kDsiSwReset = 0x118;   // dsi.xml RESET 0x114, with the 6G re
 constexpr uint32_t kDsiResetClocks = 0x23f | (1u << 8) | (1u << 11) | (1u << 21);
 constexpr uint32_t kDsiCmdDmaCtrl = 0x03c, kDsiDmaLength = 0x04c, kDsiAckErr = 0x068, kDsiTrigCtrl = 0x084, kDsiTrigDma = 0x090,
                    kDsiTpgCtrl = 0x15c, kDsiTpgFifo = 0x17c, kDsiDmaCtrl1 = 0x390, kDsiShadow[3] = {0x1e4, 0x1e8, 0x1ec};
+constexpr uint32_t kDsiTimingFlush = kDsiShadow[0], kDsiTimingDb = kDsiShadow[1], kDsiFifoReset = kDsiShadow[2];
 // The read path of a DCS read (msm dsi.xml RDBK 0x068 array and RDBK_DATA_CTRL 0x1d0, +4 here; dsi_host.c msm_dsi_host_cmd_rx: CLR, then
 // the read with the BTA flag, the reply in RDBK_DATA0 big-endian: data type, value, 0, ECC).
 constexpr uint32_t kDsiRdbkData0 = 0x06c, kDsiRdbkCtrl = 0x1d4;
@@ -92,7 +93,8 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
     if (modeTiming) {
       if (pa == intfReg(i, kIntfAvrMode)) return v == 0;
       if (pa == intfReg(i, kIntfAvrVtotal)) return v == idle::kStillClocks;
-      const uint32_t timing[] = {kIntfHsyncCtl, kIntfVsyncWidth, kIntfDispVStart, kIntfDispVEnd};
+      if (pa == intfReg(i, kIntfConfig2)) return (v & kIntfDynamicRefresh) == kIntfDynamicRefresh;
+      const uint32_t timing[] = {kIntfHsyncCtl, kIntfVsyncWidth, kIntfDispVStart, kIntfDispVEnd, kIntfProgDrStart};
       for (uint32_t off : timing)
         if (pa == intfReg(i, off)) return v != 0;
     }
@@ -277,6 +279,7 @@ struct Rate {
   uint32_t frames[2] = {0, 0};
   uint64_t us = 0;
   bool lockstep = false;
+  uint32_t apartNs = 0, apartMaxNs = 0;   // two positions (DpuModeSwitch.h): how far the halves' periods differ, and what the reads can make of it
 };
 template <class Io, class Poll = PlainPoll>
 Rate measureRate(Io &io, uint32_t ms, const Poll &poll = {})
@@ -295,13 +298,17 @@ Rate measureRate(Io &io, uint32_t ms, const Poll &poll = {})
   return r;
 }
 
-// INTF1's line counter inside [lo, hi] (a frame start is then at least vtotal - hi lines away and lo lines behind). Sleeps while
+// INTF1's line counter inside [lo, hi] (a frame start is then at least vtotal - hi lines away and lo lines behind). Sleeps once while
 // far, spins when near. False when the window did not come within timeoutUs (a counter that does not move).
+// lineNs is the live timing's (modes::lineNs). A blocking sleep ends late by up to a millisecond or more and a front porch can be 177 us
+// long (144 Hz): a sleep that ran past the window is followed by polling up to the next one. Sleeping again would run past that one too,
+// for as long as the lateness and the frame stay in step (W-451: 50 ms, seven frames, without one hit).
 template <class Io, class Poll = PlainPoll>
-bool waitLines(Io &io, unsigned lo, unsigned hi, unsigned vtotal, uint32_t timeoutUs, uint32_t lineNs = kLineNs, const Poll &poll = {})
+bool waitLines(Io &io, unsigned lo, unsigned hi, unsigned vtotal, uint32_t timeoutUs, uint32_t lineNs, const Poll &poll = {})
 {
   if (lo > hi || hi >= vtotal || !lineNs) return false;
   const uint64_t start = io.nowUs();
+  bool slept = false;
   for (;;) {
     const uint64_t pa = intfReg(1, kIntfLineCount);
     const uint32_t line = io.rd(pa);
@@ -314,7 +321,8 @@ bool waitLines(Io &io, unsigned lo, unsigned hi, unsigned vtotal, uint32_t timeo
     const uint64_t lines = line < lo ? lo - line : (line < vtotal ? vtotal - line : 0) + lo;
     const uint64_t us = lines * lineNs / 1000;
     const uint32_t remaining = timeoutUs - uint32_t(elapsed);
-    if (us > 2500 && remaining >= 1000) {
+    if (!slept && us > 2500 && remaining >= 1000) {
+      slept = true;
       const uint64_t ms = (us - 1500) / 1000;
       poll.pause(io, uint32_t(ms < remaining / 1000 ? ms : remaining / 1000) * 1000, true, {pa, line});
     } else {
